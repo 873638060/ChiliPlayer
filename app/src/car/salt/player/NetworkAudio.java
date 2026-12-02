@@ -12,7 +12,7 @@ final class NetworkAudio implements BASS.BASS_FILEPROCS {
     private final RandomAccessFile reader;
     private volatile HttpURLConnection connection;
     private volatile boolean closed;
-    private boolean done;
+    private boolean done,headersReady;
     private IOException failure;
     private long downloaded,length=-1,position;
     NetworkAudio(Context context,String address)throws IOException {
@@ -42,7 +42,7 @@ final class NetworkAudio implements BASS.BASS_FILEPROCS {
             }
             if(c==null)throw new IOException("Too many redirects");
             String size=c.getHeaderField("Content-Length");
-            synchronized(this){try{length=size==null?-1:Long.parseLong(size);}catch(NumberFormatException ignored){}notifyAll();}
+            synchronized(this){try{length=size==null?-1:Long.parseLong(size);}catch(NumberFormatException ignored){}headersReady=true;notifyAll();}
             try(InputStream in=c.getInputStream();OutputStream out=new FileOutputStream(file)){
                 byte[] data=new byte[65536];int n;
                 while(!closed&&(n=in.read(data))!=-1){
@@ -60,7 +60,7 @@ final class NetworkAudio implements BASS.BASS_FILEPROCS {
         if(failure!=null)throw failure;
         try{wait(1000);}catch(InterruptedException ex){Thread.currentThread().interrupt();throw new InterruptedIOException();}
     }
-    public synchronized long FILELENPROC(Object user){try{while(length<0&&!done)waitData();return Math.max(0,length);}catch(IOException ex){return 0;}}
+    public synchronized long FILELENPROC(Object user){try{while(!headersReady&&!done)waitData();return Math.max(0,length);}catch(IOException ex){return 0;}}
     public synchronized int FILEREADPROC(ByteBuffer buffer,int requested,Object user){
         try{
             while(downloaded-position<requested&&!done)waitData();
@@ -72,7 +72,7 @@ final class NetworkAudio implements BASS.BASS_FILEPROCS {
             position+=n;return n;
         }catch(IOException ex){failure=ex;return 0;}
     }
-    public synchronized boolean FILESEEKPROC(long offset,Object user){if(closed||offset<0||(length>=0&&offset>length))return false;position=offset;return true;}
+    public synchronized boolean FILESEEKPROC(long offset,Object user){if(closed||failure!=null||offset<0||offset>downloaded)return false;position=offset;return true;}
     public void FILECLOSEPROC(Object user){close();}
     synchronized boolean failed(){return failure!=null;}
     void cancel(){synchronized(this){closed=true;notifyAll();}HttpURLConnection c=connection;if(c!=null)new Thread(c::disconnect,"Close audio connection").start();}

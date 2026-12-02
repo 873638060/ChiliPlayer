@@ -113,7 +113,7 @@ public class SystemMergeProbe extends Instrumentation {
         waitMain(()->h.libraryReady&&listView(h.content)!=null&&listView(h.content).getFirstVisiblePosition()>=29,"list scroll restored after activity recreation");
         runOnMainSync(()->h.scan(Uri.parse("content://car.salt.unifiedprobe.pipe/tree/slowScan")));Thread.sleep(300);runOnMainSync(()->h.finish());
         Library.save(c,"library",Track.pack(many));Thread.sleep(4500);
-        check(Library.load(c,"library").length()==80,"destroyed scan cannot overwrite newer library snapshot");
+        int countAfterClose=Library.load(c,"library").length();check(countAfterClose==80,"destroyed scan cannot overwrite newer library snapshot, count="+countAfterClose);
         h=(Home)startActivitySync(new Intent(c,Home.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));waitMain(()->h.libraryReady,"new activity restored after cancelled scan");
     }
     void uiScreens(Context c)throws Exception{
@@ -129,7 +129,7 @@ public class SystemMergeProbe extends Instrumentation {
             for(String page:new String[]{"本地","服务器","扫描音乐","设置","日志","歌词"}){
                 runOnMainSync(()->{h.logsExpanded=page.equals("日志");h.go(page.equals("日志")?"设置":page);});Thread.sleep(800);
                 try(OutputStream out=new FileOutputStream(new File(dir,"step.txt"))){out.write(((dark?"dark-":"light-")+page).getBytes("UTF-8"));}
-                runOnMainSync(()->{android.graphics.Bitmap bitmap=android.graphics.Bitmap.createBitmap(h.root.getWidth(),h.root.getHeight(),android.graphics.Bitmap.Config.ARGB_8888);h.root.draw(new android.graphics.Canvas(bitmap));try(OutputStream out=new FileOutputStream(new File(dir,(dark?"dark-":"light-")+page+".png"))){bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out);}catch(IOException e){throw new RuntimeException(e);}finally{bitmap.recycle();}});
+                waitMain(()->{if(h.root.getWidth()==0||h.root.getHeight()==0)return false;android.graphics.Bitmap bitmap=android.graphics.Bitmap.createBitmap(h.root.getWidth(),h.root.getHeight(),android.graphics.Bitmap.Config.ARGB_8888);h.root.draw(new android.graphics.Canvas(bitmap));try(OutputStream out=new FileOutputStream(new File(dir,(dark?"dark-":"light-")+page+".png"))){bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out);}catch(IOException e){throw new RuntimeException(e);}finally{bitmap.recycle();}return true;},"rendered "+page);
 
             }
         }

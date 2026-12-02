@@ -25,7 +25,7 @@ public class AuditProbe extends Instrumentation {
     Object field(Object target,String name)throws Exception{Field f=target.getClass().getDeclaredField(name);f.setAccessible(true);return f.get(target);}
     SoftPlayer player()throws Exception{return (SoftPlayer)field(home.deck,"audio");}
     void play()throws Exception{main(()->{home.deck.mode=0;home.deck.replace(Arrays.asList(track),0);});until(()->home.deck.playing());}
-    void screenshot(String name)throws Exception{main(()->{android.graphics.Bitmap bitmap=android.graphics.Bitmap.createBitmap(home.root.getWidth(),home.root.getHeight(),android.graphics.Bitmap.Config.ARGB_8888);home.root.draw(new android.graphics.Canvas(bitmap));try(OutputStream out=new FileOutputStream(new File(getTargetContext().getExternalFilesDir(null),name))){bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out);}bitmap.recycle();});}
+    void screenshot(String name)throws Exception{until(()->home.root.getWidth()>0&&home.root.getHeight()>0);main(()->{android.graphics.Bitmap bitmap=android.graphics.Bitmap.createBitmap(home.root.getWidth(),home.root.getHeight(),android.graphics.Bitmap.Config.ARGB_8888);home.root.draw(new android.graphics.Canvas(bitmap));try(OutputStream out=new FileOutputStream(new File(getTargetContext().getExternalFilesDir(null),name))){bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out);}bitmap.recycle();});}
     public void onStart(){Bundle result=new Bundle();try{
         Context c=getTargetContext();File file=new File(c.getFilesDir(),"audit.wav");try(InputStream in=getContext().getAssets().open("03 Waves.wav");OutputStream out=new FileOutputStream(file)){byte[] b=new byte[65536];int n;while((n=in.read(b))>0)out.write(b,0,n);}
         track=new Track(new JSONObject().put("id",Uri.fromFile(file).toString()).put("title","车机测试音轨").put("artist","轻椒音乐"));
@@ -67,8 +67,8 @@ public class AuditProbe extends Instrumentation {
             test("Reopened activity refreshes progress when service was already playing",()->{
                 play();main(()->home.finish());waitForIdleSync();
                 home=(Home)startActivitySync(new Intent(c,Home.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));until(()->home.deck!=null&&home.deck.playing());
-                main(()->home.go("播放"));waitForIdleSync();String[] text={""};main(()->text[0]=home.clockText.getText().toString());Thread.sleep(1700);
-                main(()->check(!home.clockText.getText().toString().equals(text[0]),"rebound activity progress froze"));
+                main(()->home.go("播放"));waitForIdleSync();String[] text={""};main(()->text[0]=home.clockText.getText().toString());
+                until(()->home.clockText!=null&&!home.clockText.getText().toString().equals(text[0]));
             });
             screenshot("audit-player.png");main(()->home.go("本地"));waitForIdleSync();screenshot("audit-list.png");
         }

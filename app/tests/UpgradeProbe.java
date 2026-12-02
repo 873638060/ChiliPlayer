@@ -10,8 +10,8 @@ import org.json.*;
 
 /** Run seed on the original APK, then verify after an in-place upgrade. */
 public class UpgradeProbe extends Instrumentation {
-    Home home;String phase;StringBuilder log=new StringBuilder();
-    public void onCreate(Bundle b){super.onCreate(b);phase=b.getString("phase","");start();}
+    Home home;String phase,expectedVersion;int expectedCode;StringBuilder log=new StringBuilder();
+    public void onCreate(Bundle b){super.onCreate(b);phase=b.getString("phase","");expectedVersion=b.getString("version",phase.equals("seed")?"0.3.7.5":"0.4.0");expectedCode=Integer.parseInt(b.getString("code",phase.equals("seed")?"17":"18"));start();}
     void check(boolean ok,String name){if(!ok)throw new AssertionError(name);log.append(name).append('\n');}
     void until(java.util.concurrent.Callable<Boolean> condition,String name)throws Exception{for(int i=0;i<160;i++){boolean[] ok={false};Throwable[] error={null};runOnMainSync(()->{try{ok[0]=condition.call();}catch(Throwable e){error[0]=e;}});if(error[0]!=null)throw new Exception(error[0]);if(ok[0]){check(true,name);return;}Thread.sleep(100);}throw new AssertionError(name);}
     JSONObject saved(Context c,String name)throws Exception{try(InputStream in=new FileInputStream(new File(c.getFilesDir(),name))){return new JSONObject(new String(Library.bytes(in,8*1024*1024),"UTF-8"));}}
@@ -20,8 +20,8 @@ public class UpgradeProbe extends Instrumentation {
         Context c=getTargetContext();home=(Home)startActivitySync(new Intent(c,Home.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         until(()->home.deck!=null&&home.deck.restored&&home.libraryReady,"activity, catalog and service restored");
         android.content.pm.PackageInfo info=c.getPackageManager().getPackageInfo(c.getPackageName(),0);
+        check(info.versionName.equals(expectedVersion)&&info.versionCode==expectedCode,"installed "+expectedVersion+" code "+expectedCode);
         if(phase.equals("seed")){
-            check(info.versionName.equals("0.3.7.5")&&info.versionCode==17,"seed runs on original 0.3.7.5 code 17");
             File audio=new File(c.getFilesDir(),"upgrade.wav");try(InputStream in=getContext().getAssets().open("03 Waves.wav");OutputStream out=new FileOutputStream(audio)){out.write(Library.bytes(in,8*1024*1024));}
             ArrayList<Track> songs=new ArrayList<>();for(int i=0;i<3;i++)songs.add(new Track(new JSONObject().put("id",Uri.fromFile(audio).toString()).put("title","Upgrade-"+i)));
             Library.save(c,"library",Track.pack(songs));Server server=new Server("http://127.0.0.1:18053","demo","demo");server.save(c);
@@ -38,7 +38,6 @@ public class UpgradeProbe extends Instrumentation {
             try(OutputStream out=new FileOutputStream(new File(c.getFilesDir(),"upgrade-expected.json"))){out.write(expected.toString().getBytes("UTF-8"));}
             check(home.deck.explicitNext.size()==1&&home.deck.history.size()==1,"original pending queue and history seeded");
         }else{
-            check(info.versionName.equals("0.4.0")&&info.versionCode==18,"unified 0.4.0 code 18 installed");
             JSONObject expected=saved(c,"upgrade-expected.json");
             check(c.getApplicationInfo().uid==expected.getInt("uid"),"application UID retained by in-place upgrade");
             check(c.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)==expected.getInt("permission"),"storage permission retained");

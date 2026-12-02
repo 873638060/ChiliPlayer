@@ -19,6 +19,8 @@ foreach($abi in $abis){foreach($library in $libraries){
     if((Get-FileHash -LiteralPath "$PSScriptRoot/native/$relative" -Algorithm SHA256).Hash -ne $entry[0].sha256){throw "Native library hash mismatch: $relative"}
 }}
 $out=Join-Path $project "dist/ChiliPlayer-$($version.name).apk"
+if(Test-Path -LiteralPath $out){throw "Version output already exists: $out"}
+$candidate=Join-Path $work 'signed-candidate.apk'
 function run([string]$program,[string[]]$arguments){& $program @arguments;if($LASTEXITCODE){throw "$program failed ($LASTEXITCODE)"}}
 New-Item -Type Directory -Force "$work/classes","$work/gen","$work/dex","$project/dist" | Out-Null
 if(!$SigningKey){
@@ -39,8 +41,9 @@ try{
     foreach($abi in $abis){foreach($library in $libraries){[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$PSScriptRoot/native/$abi/$library","lib/$abi/$library") | Out-Null}}
 }finally{$zip.Dispose()}
 run "$toolsDir/zipalign.exe" @('-f','4',"$work/base.apk","$work/aligned.apk")
-run "$jdk/bin/java.exe" @('-jar',"$toolsDir/lib/apksigner.jar",'sign','--ks',$SigningKey,'--ks-pass','pass:android','--v4-signing-enabled','false','--out',$out,"$work/aligned.apk")
-run "$jdk/bin/java.exe" @('-jar',"$toolsDir/lib/apksigner.jar",'verify','--verbose','--min-sdk-version','23',$out)
-$certificate=& "$jdk/bin/java.exe" -jar "$toolsDir/lib/apksigner.jar" verify --print-certs $out
+run "$jdk/bin/java.exe" @('-jar',"$toolsDir/lib/apksigner.jar",'sign','--ks',$SigningKey,'--ks-pass','pass:android','--v4-signing-enabled','false','--out',$candidate,"$work/aligned.apk")
+run "$jdk/bin/java.exe" @('-jar',"$toolsDir/lib/apksigner.jar",'verify','--verbose','--min-sdk-version','23',$candidate)
+$certificate=& "$jdk/bin/java.exe" -jar "$toolsDir/lib/apksigner.jar" verify --print-certs $candidate
 if($LASTEXITCODE -or (($certificate -join "`n") -notmatch 'certificate SHA-256 digest: 9c147bd46cae96305c66eefb076454e2d386e18dcb6e6f95eabfc6e3305e68e2')){throw 'Signing certificate does not match ChiliPlayer 0.3.7.5'}
+[IO.File]::Move($candidate,$out)
 "Built $out ($((Get-Item -LiteralPath $out).Length) bytes)"

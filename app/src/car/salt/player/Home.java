@@ -42,7 +42,7 @@ public final class Home extends Activity {
         tools.addView(slot,new LinearLayout.LayoutParams(0,dp(48),1));
         ImageView symbol=new ImageView(this);symbol.setImageDrawable(new Glyph(kind,color));
         slot.addView(symbol,new FrameLayout.LayoutParams(dp(22),dp(22),Gravity.CENTER));
-        slot.setContentDescription(name);slot.setFocusable(true);slot.setOnClickListener(v->click.run());
+        slot.setTag(kind);slot.setContentDescription(name);slot.setFocusable(true);slot.setOnClickListener(v->click.run());
     }
     ImageView miniCover,playIcon; TextView miniDetail;
     ImageView icon(LinearLayout parent,String kind,String description,int color,Runnable run){
@@ -80,7 +80,7 @@ public final class Home extends Activity {
             CatalogStore.Snapshot snapshot=CatalogStore.load(this);final String warning=problem;
             ui(()->{local.addAll(loaded);remote.addAll(snapshot.songs);catalogLoaded=snapshot.found||!snapshot.error.isEmpty();catalogComplete=snapshot.complete;
                 serverNote=!snapshot.error.isEmpty()?snapshot.error:snapshot.found&&!snapshot.complete?"曲库尚未读取完整，点击补全继续读取":"";
-                libraryProblem=warning;libraryReady=true;Journal.event(this,"恢复本地曲库 "+local.size()+" 首");render();});
+                libraryProblem=warning;libraryReady=true;if(warning.isEmpty())repairLegacyTitles(loaded);Journal.event(this,"恢复本地曲库 "+local.size()+" 首");render();});
         });
         if(b!=null){page=b.getString("page","本地");category=b.getString("category","歌曲");group=b.getString("group","");query=b.getString("query","");}
         render();bound=bindService(new Intent(this,Deck.class),connection,BIND_AUTO_CREATE);
@@ -96,12 +96,20 @@ public final class Home extends Activity {
     void restoreUi(){try{JSONObject state=new JSONObject(getPreferences(0).getString("uiState","{}"));page=state.optString("page","本地");category=state.optString("category","歌曲");group=state.optString("group");query=state.optString("query");serverSearch=state.optString("serverSearch");returnPage=state.optString("returnPage","本地");JSONObject positions=state.optJSONObject("positions");if(positions!=null){Iterator<String> keys=positions.keys();while(keys.hasNext()){String key=keys.next();JSONArray value=positions.getJSONArray(key);listPositions.put(key,new int[]{value.getInt(0),value.getInt(1)});}}}catch(Exception e){Journal.event(this,"界面状态恢复失败");}}
     final Runnable saveUiLater=()->saveUiState();
     void scheduleUiSave(){timer.removeCallbacks(saveUiLater);timer.postDelayed(saveUiLater,350);}
-    protected void onPause(){super.onPause();if(remoteSeeking){remoteSeeking=false;seeking=false;}saveUiState();}
+    protected void onPause(){super.onPause();remoteUi.cancelHold();if(remoteSeeking){remoteSeeking=false;seeking=false;}saveUiState();}
     protected void onStart(){super.onStart();uiActive=true;if(deck!=null)changed();timer.removeCallbacks(tick);timer.post(tick);}
     protected void onStop(){uiActive=false;timer.removeCallbacks(tick);super.onStop();saveUiState();}
 
     void saveUiState(){if(!libraryReady)return;try{JSONObject state=new JSONObject().put("page",page).put("category",category).put("group",group).put("query",query).put("serverSearch",serverSearch).put("returnPage",returnPage);JSONObject positions=new JSONObject();for(Map.Entry<String,int[]> e:listPositions.entrySet())positions.put(e.getKey(),new JSONArray().put(e.getValue()[0]).put(e.getValue()[1]));state.put("positions",positions);getPreferences(0).edit().putString("uiState",state.toString()).apply();}catch(Exception e){Journal.event(this,"界面状态保存失败");}}
-    public void onDestroy(){if(scanning)synchronized(scanLock){scanSerial.incrementAndGet();}timer.removeCallbacks(tick);timer.removeCallbacks(saveUiLater);if(deck!=null)deck.change=null;if(bound)unbindService(connection);io.shutdownNow();super.onDestroy();}
+    private volatile boolean closingLibrary;
+    private boolean staleLibraryWrite(int token){
+        return closingLibrary||isFinishing()||isDestroyed()||scanSerial.get()!=token||Thread.currentThread().isInterrupted();
+    }
+    @Override public void finish(){
+        closingLibrary=true;
+        super.finish();
+    }
+    public void onDestroy(){remoteUi.cancelHold();closingLibrary=true;timer.removeCallbacks(tick);timer.removeCallbacks(saveUiLater);if(deck!=null)deck.change=null;if(bound)unbindService(connection);io.shutdownNow();super.onDestroy();}
     int dp(float n){return Math.round(getResources().getDisplayMetrics().density*n);}
     LinearLayout col(){LinearLayout v=new LinearLayout(this);v.setOrientation(1);return v;}
     LinearLayout row(){LinearLayout v=new LinearLayout(this);v.setGravity(Gravity.CENTER_VERTICAL);return v;}
@@ -192,7 +200,19 @@ public final class Home extends Activity {
     void sortMenu(){new AlertDialog.Builder(this).setTitle("歌曲排序").setSingleChoiceItems((page.equals("服务器")?new String[]{"歌曲名称","歌手","专辑"}:new String[]{"歌曲名称","歌手","专辑","文件名","最近修改"}),getPreferences(0).getInt(page.equals("服务器")?"serverSort":"sort",0),(d,n)->{getPreferences(0).edit().putInt(page.equals("服务器")?"serverSort":"sort",n).apply();d.dismiss();render();}).show();}
     void sortTracks(List<Track> tracks){
         int sort=getPreferences(0).getInt(page.equals("服务器")?"serverSort":"sort",0);java.text.Collator collator=java.text.Collator.getInstance(Locale.CHINA);
-        Collections.sort(tracks,(a,b)->{if(sort==4)return Long.compare(b.data.optLong("mtime"),a.data.optLong("mtime"));String key=new String[]{"title","artist","album","file"}[sort];int result=Integer.compare(indexRank(a.get(key)),indexRank(b.get(key)));if(result==0)result=collator.compare(a.get(key),b.get(key));return result!=0?result:collator.compare(a.title(),b.title());});
+        if(sort==4){Collections.sort(tracks,(a,b)->Long.compare(b.data.optLong("mtime"),a.data.optLong("mtime")));return;}
+        String key=new String[]{"title","artist","album","file"}[sort];
+        Map<String,Integer> ranks=new HashMap<>();
+        for(Track track:tracks){
+            String value=track.get(key);
+            if(!ranks.containsKey(value))ranks.put(value,indexRank(value));
+        }
+        Collections.sort(tracks,(a,b)->{
+            String left=a.get(key),right=b.get(key);
+            int result=Integer.compare(ranks.get(left),ranks.get(right));
+            if(result==0)result=collator.compare(left,right);
+            return result!=0?result:collator.compare(a.title(),b.title());
+        });
     }
     static final String INDEX="0ABCDEFGHIJKLMNOPQRSTUVWXYZ#";
     static int indexRank(String title){return INDEX.indexOf(initial(title));}
@@ -392,24 +412,63 @@ public final class Home extends Activity {
         return dir.equals(t.get("tree"))||t.id().startsWith(dir+"/document/");
     }
     void removeFolder(String dir){
-        if(scanning)return;
+        if(scanning||!libraryReady)return;
         ArrayList<Track> kept=new ArrayList<>();for(Track t:local)if(!belongs(t,dir))kept.add(t);
-        try{Library.save(this,"library",Track.pack(kept));Set<String> dirs=folders();dirs.remove(dir);saveFolders(dirs);
-            local.clear();local.addAll(kept);render();
-        }catch(Exception e){toast("目录移除失败");}
+        scanning=true;
+        final int token=scanSerial.incrementAndGet();
+        render();
+        io.execute(()->{
+            try{
+                synchronized(scanLock){
+                    if(staleLibraryWrite(token))return;
+                    Library.save(this,"library",Track.pack(kept));
+                    Set<String> dirs=folders();dirs.remove(dir);saveFolders(dirs);
+                }
+                ui(()->{local.clear();local.addAll(kept);scanning=false;render();});
+            }catch(Exception e){ui(()->{scanning=false;toast("目录移除失败");render();});}
+        });
+    }
+    private void repairLegacyTitles(List<Track> original){
+        final int token=scanSerial.get();
+        io.execute(()->{
+            ArrayList<Track> repaired=new ArrayList<>(original);
+            boolean changed=false;
+            try{
+                for(int i=0;i<original.size();i++){
+                    if(staleLibraryWrite(token))return;
+                    Track track=original.get(i);
+                    String name=track.get("file");
+                    if(track.data.has("titleSource")||name.lastIndexOf('.')<=0||!Library.fileTitle(track.title(),name))continue;
+                    JSONObject replacement=Library.metadata(this,Uri.parse(track.id()),name,
+                            track.data.optLong("size"),track.data.optLong("mtime"),track);
+                    if("retry".equals(replacement.optString("titleSource")))continue;
+                    JSONObject data=new JSONObject(track.data.toString());
+                    for(String field:new String[]{"title","artist","album","duration","titleSource"}){
+                        if(replacement.has(field))data.put(field,replacement.get(field));
+                    }
+                    repaired.set(i,new Track(data));changed=true;
+                }
+                if(!changed)return;
+                synchronized(scanLock){
+                    if(staleLibraryWrite(token))return;
+                    Library.save(this,"library",Track.pack(repaired));
+                }
+                ui(()->{if(scanSerial.get()==token){local.clear();local.addAll(repaired);render();}});
+            }catch(Exception e){Journal.event(this,"旧曲库标签修复待重试");}
+        });
     }
     void scan(Uri tree){
         if(scanning||!libraryReady)return;final int scanToken=scanSerial.incrementAndGet();String dir=tree.toString();Set<String> dirs=folders();dirs.add(dir);saveFolders(dirs);
         ArrayList<Track> previous=new ArrayList<>(),kept=new ArrayList<>();
         for(Track t:local){if(belongs(t,dir))previous.add(t);else kept.add(t);}
         scanning=true;render();io.execute(()->{try{
-            kept.addAll(Library.scan(this,tree,previous));synchronized(scanLock){if(scanToken!=scanSerial.get()||Thread.currentThread().isInterrupted())return;Library.save(this,"library",Track.pack(kept));}
+            kept.addAll(Library.scan(this,tree,previous));synchronized(scanLock){if(staleLibraryWrite(scanToken))return;Library.save(this,"library",Track.pack(kept));}
             ui(()->{local.clear();local.addAll(kept);scanning=false;render();toast("扫描完成");});
         }catch(Exception e){if(scanToken!=scanSerial.get())return;Journal.event(this,"扫描失败 · "+e.getClass().getSimpleName());ui(()->{scanning=false;render();
             if(e instanceof Library.EmptyFolder)new AlertDialog.Builder(this).setMessage("目录读取成功但没有音乐。请确认 U 盘已就绪；是否清理该目录的旧歌曲记录？").setNegativeButton("保留",null).setPositiveButton("清理记录",(d,w)->clearEmptyFolder(dir,scanToken)).show();
             else toast("目录暂不可读或保存失败，原曲库已保留");});}});
     }
-    void clearEmptyFolder(String dir,int token){if(scanning||token!=scanSerial.get())return;ArrayList<Track> kept=new ArrayList<>();for(Track t:local)if(!belongs(t,dir))kept.add(t);scanning=true;io.execute(()->{try{synchronized(scanLock){if(token!=scanSerial.get())return;Library.save(this,"library",Track.pack(kept));}ui(()->{local.clear();local.addAll(kept);scanning=false;render();});}catch(Exception e){ui(()->{scanning=false;toast("清理未保存，原记录已保留");render();});}});}
+    void clearEmptyFolder(String dir,int token){if(scanning||token!=scanSerial.get())return;ArrayList<Track> kept=new ArrayList<>();for(Track t:local)if(!belongs(t,dir))kept.add(t);scanning=true;io.execute(()->{try{synchronized(scanLock){if(staleLibraryWrite(token))return;Library.save(this,"library",Track.pack(kept));}ui(()->{local.clear();local.addAll(kept);scanning=false;render();});}catch(Exception e){ui(()->{scanning=false;toast("清理未保存，原记录已保留");render();});}});}
     void ui(Runnable fn){runOnUiThread(()->{if(!isFinishing()&&!isDestroyed())fn.run();});}
     void askSearch(boolean online){EditText field=new EditText(this);field.setSingleLine();field.setHint("歌曲或歌手");field.setText(online?serverSearch:query);
         new AlertDialog.Builder(this).setTitle(online?"搜索服务器曲库":"搜索本地曲库").setView(field).setPositiveButton("搜索",(d,w)->{String q=field.getText().toString().trim();
@@ -436,7 +495,7 @@ public final class Home extends Activity {
     JSONObject callServer(Server server,String operation,String... params) throws Exception {
         try {
             JSONObject reply=server.call(operation,params);
-            Journal.event(this,"Subsonic "+operation+" 成功");
+            if(!operation.equals("getAlbum"))Journal.event(this,"Subsonic "+operation+" 成功");
             return reply;
         } catch(Exception ex) {
             String reason=ex instanceof Server.ReplyError?ex.getMessage():ex.getClass().getSimpleName();
@@ -566,9 +625,9 @@ public final class Home extends Activity {
         lyricScroll=new ScrollView(this);
         lyricScroll.setFillViewport(true);
         panel.addView(lyricScroll,new LinearLayout.LayoutParams(0,-1,1));
-        lyricsText=label("暂无歌词",19,muted);pad(lyricsText,12,16);
+        lyricsText=label("暂无歌词",22,muted);pad(lyricsText,12,16);
         lyricsText.setGravity(Gravity.CENTER);lyricScroll.addView(lyricsText);
-        activeLyric=null;
+        activeLyric=null;lyricRanges.clear();
         TextView title=label(t.title(),24,white);title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);metadata.addView(title);
         TextView artist=label(t.get("artist").isEmpty()?"未知歌手":t.get("artist"),13,muted);artist.setMaxLines(2);metadata.addView(artist);
         TextView album=label(t.get("album"),12,muted);album.setMaxLines(2);album.setEllipsize(TextUtils.TruncateAt.END);metadata.addView(album);
@@ -611,7 +670,7 @@ public final class Home extends Activity {
         io.execute(()->{try{
             if(lyric){byte[] bytes;
                 if(!t.get("lrc").isEmpty())bytes=Library.bytes(SourceAccess.open(this,Uri.parse(t.get("lrc"))),1024*1024);
-                else if(t.remote())bytes=BlobCache.get(this,"lyrics-v2|"+mediaKey(t)+"|"+(System.currentTimeMillis()/3600000),1024*1024,()->{
+                else if(t.remote())bytes=BlobCache.get(this,"lyrics-v3|"+mediaKey(t)+"|"+(System.currentTimeMillis()/3600000),1024*1024,()->{
                     Server server=Server.load(this);if(!server.account().equals(t.get("server")))return null;
                     try{String structured=Lyrics.structured(callServer(server,"getLyricsBySongId","id",t.id()));if(!structured.trim().isEmpty())return structured.getBytes("UTF-8");}catch(Server.ReplyError unsupported){Journal.event(this,"同步歌词接口不可用，尝试传统歌词");}
                     JSONObject result=callServer(server,"getLyrics","artist",t.get("artist"),"title",t.title()).optJSONObject("lyrics");return (result==null?"":result.optString("value")).getBytes("UTF-8");
@@ -630,19 +689,36 @@ public final class Home extends Activity {
             if(lyricsText!=null&&!lines.isEmpty()){Map.Entry<Integer,String> cur=lines.floorEntry(pos);highlightLyric(cur==null?-1:cur.getKey());}}}
     ScrollView lyricScroll;
     Integer activeLyric;
+    final Map<Integer,int[]> lyricRanges=new HashMap<>();
+    final android.text.style.StyleSpan lyricBold=new android.text.style.StyleSpan(Typeface.BOLD);
+    android.text.style.ForegroundColorSpan lyricAccent;
     void highlightLyric(int stamp){
         if(activeLyric!=null&&activeLyric==stamp)return;
-        activeLyric=stamp;android.text.SpannableStringBuilder text=new android.text.SpannableStringBuilder();int offset=0;
-        for(Map.Entry<Integer,String> line:lines.entrySet()){
-            int start=text.length();text.append(line.getValue());
-            if(line.getKey()==stamp){offset=start;text.setSpan(new android.text.style.ForegroundColorSpan(ACCENT),start,text.length(),33);
-                text.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),start,text.length(),33);}
-            text.append("\n\n");
+        TextView target=lyricsText;
+        if(lyricRanges.isEmpty()){
+            android.text.SpannableStringBuilder text=new android.text.SpannableStringBuilder();
+            for(Map.Entry<Integer,String> row:lines.entrySet()){
+                int start=text.length();String value=row.getValue();
+                text.append(value);
+                int split=value.indexOf('\n');
+                if(split>=0&&split+1<value.length())text.setSpan(new android.text.style.RelativeSizeSpan(19f/22f),start+split+1,text.length(),33);
+                lyricRanges.put(row.getKey(),new int[]{start,text.length()});
+                text.append("\n\n");
+            }
+            target.setTextColor((MUTED&0xffffff)|0xb3000000);
+            target.setText(text,TextView.BufferType.SPANNABLE);
+            lyricAccent=new android.text.style.ForegroundColorSpan(ACCENT);
         }
-        TextView target=lyricsText;ScrollView scroll=lyricScroll;target.setText(text);final int currentOffset=offset;
+        android.text.Spannable text=(android.text.Spannable)target.getText();
+        text.removeSpan(lyricBold);text.removeSpan(lyricAccent);activeLyric=stamp;
+        int[] range=lyricRanges.get(stamp);if(range==null||range[0]==range[1])return;
+        text.setSpan(lyricBold,range[0],range[1],33);
+        text.setSpan(lyricAccent,range[0],range[1],33);
+        ScrollView scroll=lyricScroll;
         target.post(()->{android.text.Layout layout=target.getLayout();if(layout!=null&&target==lyricsText){
-            int y=layout.getLineTop(layout.getLineForOffset(currentOffset))+target.getTotalPaddingTop();
-            scroll.smoothScrollTo(0,Math.max(0,y-scroll.getHeight()/2));}});
+            int first=layout.getLineTop(layout.getLineForOffset(range[0]));
+            int last=layout.getLineBottom(layout.getLineForOffset(range[1]-1));
+            scroll.smoothScrollTo(0,Math.max(0,target.getTotalPaddingTop()+(first+last-scroll.getHeight())/2));}});
     }
     final Runnable tick=new Runnable(){public void run(){if(!uiActive)return;update();if(deck!=null&&deck.want)timer.postDelayed(this,700);}};
     @Override public boolean dispatchTouchEvent(MotionEvent event){if(event.getAction()==MotionEvent.ACTION_DOWN)remoteUi.touch();return super.dispatchTouchEvent(event);}

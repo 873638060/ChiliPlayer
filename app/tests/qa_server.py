@@ -10,6 +10,11 @@ class Handler(BaseHTTPRequestHandler):
         name=url.path.split('/')[-1].replace('.view','')
         ok=q.get('u')=='demo' and q.get('t')==hashlib.md5(('demo'+q.get('s','')).encode()).hexdigest()
         with (base/'server-check.log').open('a') as log: log.write(name+' '+str(ok)+'\n')
+        if name=="unknown-length":
+            import time
+            self.send_response(200);self.end_headers()
+            self.wfile.write(b"test");self.wfile.flush();time.sleep(4)
+            return
         if not ok:self.send_error(403);return
         if name=='qaMode':state['mode']=q.get('value','normal')
         if name=='getAlbumList2' and state['mode'] in ('legacy','fail'):self.send_error(404 if state['mode']=='legacy' else 503);return

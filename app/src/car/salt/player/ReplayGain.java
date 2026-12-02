@@ -73,7 +73,8 @@ final class ReplayGain {
             for(byte raw:lengths){int length=raw&255;byte[] part=new byte[length];in.readFully(part);packet.write(part);total+=length;if(packet.size()>1024*1024)return;if(length<255){byte[] data=packet.toByteArray();packet.reset();if(data.length>=8&&new String(data,0,8,"US-ASCII").equals("OpusTags")){comments(data,8,tags);return;}if(data.length>=7&&data[0]==3&&new String(data,1,6,"US-ASCII").equals("vorbis")){comments(data,7,tags);return;}}}
         }
     }
-    static JSONObject read(InputStream source)throws Exception{
+    static JSONObject read(InputStream source)throws Exception{return read(source,false);}
+    static JSONObject read(InputStream source,boolean titles)throws Exception{
         JSONObject tags=new JSONObject();BufferedInputStream buffered=new BufferedInputStream(source);buffered.mark(10);DataInputStream in=new DataInputStream(buffered);
         byte[] head=new byte[10];in.readFully(head);buffered.reset();
         if(head[0]=='O'&&head[1]=='g'&&head[2]=='g'&&head[3]=='S'){ogg(in,tags);return tags;}
@@ -82,6 +83,14 @@ final class ReplayGain {
             skip(in,10);byte[] data=new byte[size];in.readFully(data);int p=0;
             if((head[5]&64)!=0){if(size<4)return tags;p=integer(data,0,version==4)+(version==3?4:0);}
             while(p>=0&&p+10<=size){String id=new String(data,p,4,"ISO-8859-1");int len=integer(data,p+4,version==4);int flags=data[p+9]&255;p+=10;if(len<=0||len>size-p)break;
+                if(titles && id.equals("TIT2") && flags==0){
+                    int encoding=data[p]&255;
+                    if(encoding<=3){
+                        String[] names={"ISO-8859-1","UTF-16","UTF-16BE","UTF-8"};
+                        String title=new String(data,p+1,len-1,names[encoding]).replace("\u0000","").trim();
+                        if(!title.isEmpty())tags.put("title",title);
+                    }
+                }
                 if(id.equals("TXXX")&&flags==0){int enc=data[p]&255;String charset=enc==1?"UTF-16":enc==2?"UTF-16BE":enc==3?"UTF-8":"ISO-8859-1";String text=new String(data,p+1,len-1,Charset.forName(charset));int zero=text.indexOf('\0');if(zero>=0)tag(tags,text.substring(0,zero),text.substring(zero+1).replace("\0", "").replace("\uFEFF",""));}
                 p+=len;
             }
@@ -90,7 +99,7 @@ final class ReplayGain {
             while(!last&&total<32*1024*1024){int type=in.readUnsignedByte();last=(type&128)!=0;int size=(in.readUnsignedByte()<<16)|(in.readUnsignedByte()<<8)|in.readUnsignedByte();total+=size;
                 if((type&127)!=4||size>1024*1024){skip(in,size);continue;}
                 byte[] b=new byte[size];in.readFully(b);if(size<8)continue;int vendor=little(b,0);if(vendor<0||vendor>size-8)continue;int p=4+vendor,count=little(b,p);p+=4;
-                for(int i=0;i<count&&p+4<=size;i++){int len=little(b,p);p+=4;if(len<0||len>size-p)break;String text=new String(b,p,len,"UTF-8");p+=len;int split=text.indexOf('=');if(split>0)tag(tags,text.substring(0,split),text.substring(split+1));}
+                for(int i=0;i<count&&p+4<=size;i++){int len=little(b,p);p+=4;if(len<0||len>size-p)break;String text=new String(b,p,len,"UTF-8");p+=len;int split=text.indexOf('=');if(split>0)tag(tags,text.substring(0,split),text.substring(split+1));if(titles&&text.regionMatches(true,0,"TITLE=",0,6)&&!text.substring(6).trim().isEmpty())tags.put("title",text.substring(6).trim());}
             }
         }
         return tags;

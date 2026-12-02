@@ -1,9 +1,9 @@
-轻椒音乐 / ChiliPlayer 0.4.5
+轻椒音乐 / ChiliPlayer 0.5.0
 当前唯一活动源码目录：app/。统一ARM32＋ARM64，无独立系统/软解版本线。
 
-安装：dist/ChiliPlayer-0.4.5.apk，约1.26 MB，Android 6.0/API 23起。
+安装：dist/ChiliPlayer-0.5.0.apk，1,267,410 字节，Android 6.0/API 23起。
 与原0.3.7.5同包名car.salt.player、同证书，已验证覆盖升级保留测试数据。
-旧car.salt.soft实验包是另一应用，其数据不会自动迁入；历史源码与交付物保留作参考。
+旧car.salt.soft实验包是另一应用，其数据不会自动迁入；历史源码与交付物已移到 ../_archive/2026-11-27/，详见该目录的清理清单。
 发布详情与最新验证状态见 ../更新日志.md 和 ../README.md；编译前必须重读这些文件及 version.json，并检查 dist 最新正式 APK 实际版本，不能依据旧聊天版本编译。版本规则见 VERSIONING.txt。
 
 构建
@@ -24,11 +24,12 @@
 同一入口用-e scopeBefore true测试范围，用-e uiAudit true生成明暗截图。
 拉取中断：-e cachePhase fetch，强制停止主应用后用-e cachePhase afterFetch。
 覆盖升级：先安装原0.3.7.5，以UpgradeProbe执行-e phase seed；覆盖安装新版后执行-e phase verify，再强制停止后执行-e phase restart。
-检查INSTRUMENTATION_CODE: -1，不只看adb退出码。
+运行 am instrument -w -r 可读取原始返回码，成功为 INSTRUMENTATION_CODE: -1。
+覆盖升级测试可通过 -e version <版本名> -e code <升级序号> 指定每个阶段预期版本。
 
 Android 6 ARM32运行回归已通过。ARM64仅完成静态库检查，未在64位设备运行；未做真实车机性能或混音测试。
-验证记录：tests/verification-0.4.0/。
-APK SHA256：1e1fcd33722b7249806ceadb85d92791cb110744639d5cba99c062845bcc2ace
+0.5.0 验证记录：../build/review-0.5.0/。0.4.0 历史验证：tests/verification-0.4.0/。
+当前 0.5.0 APK SHA256：b60382cba887cc531a42c1211be2514393420e852ef08d4023a3e629414803a5
 
 0.4.1 新增目录扫描回归：car.salt.unifiedprobe/car.salt.player.FolderProbe，仅创建独立测试目录，不重写账号和曲库。已在 Android 6 ARM32 模拟器通过。
 
@@ -42,3 +43,7 @@ APK SHA256：1e1fcd33722b7249806ceadb85d92791cb110744639d5cba99c062845bcc2ace
 0.4.4 将纯图标按钮焦点统一为正圆；构建、原签名和先科 C2 明暗主题视觉验证通过。本轮未重跑模拟器/完整播放回归，参见更新日志。
 
 0.4.5 删除组件许可中的未使用组件说明；构建和先科 C2 许可弹窗核对通过，未重跑播放回归。
+
+0.4.5 已发布：https://github.com/873638060/ChiliPlayer/releases/tag/v0.4.5；线上 main 源码提交 adfb6d1，APK 与源码附件 SHA256 已核对。
+
+0.5.0 修复旧曲库标题、双语歌词、列表焦点和未知长度网络流。TitleUiProbe 在专用模拟器写入旧测试曲库，验证升级修复和歌词显示。RemoteProbe 使用 -e benchmark true 校对排序结果并输出两组耗时。本次跳过 C2 真机。

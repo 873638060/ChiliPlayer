@@ -8,6 +8,9 @@ import java.io.*;
 import java.util.*;
 
 final class SourceAccess {
+    private static final android.util.LruCache<String,Uri> recent=new android.util.LruCache<>(256);
+    static void remember(Uri original,Uri resolved){recent.put(original.toString(),resolved);}
+    static void clearRoutes(){recent.evictAll();}
     static List<Uri> candidates(Context context,Uri original){
         LinkedHashSet<Uri> choices=new LinkedHashSet<>();
         choices.add(original);
@@ -54,7 +57,10 @@ final class SourceAccess {
                 }
             }catch(Exception ignored){}
         }
-        return new ArrayList<>(choices);
+        ArrayList<Uri> result=new ArrayList<>(choices);
+        Uri preferred=recent.get(original.toString());
+        if(preferred!=null && result.remove(preferred))result.add(0,preferred);
+        return result;
     }
     static Object invoke(Object object,String method){
         try{return object.getClass().getMethod(method).invoke(object);}catch(Exception ignored){return null;}
@@ -75,11 +81,9 @@ final class SourceAccess {
         for(Uri uri:candidates(context,original)){
             try{
                 InputStream stream=context.getContentResolver().openInputStream(uri);
-                if(stream!=null)return stream;
+                if(stream!=null){remember(original,uri);return stream;}
             }catch(IOException|SecurityException ex){
-                Journal.event(context,"读取来源失败 scheme="+uri.getScheme()+" provider="+uri.getAuthority()+" · "+ex.getClass().getSimpleName());
                 failure=new IOException("文件读取失败",ex);
-                Journal.event(context,"候选文件 "+uri.buildUpon().clearQuery().fragment(null).build().toString());
             }
         }
         throw failure;

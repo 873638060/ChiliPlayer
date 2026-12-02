@@ -14,11 +14,35 @@ public class RemoteProbe extends Instrumentation {
     void check(boolean ok,String name){if(!ok)throw new AssertionError(name);report.append("PASS ").append(name).append('\n');}
     ListView list(View v){if(v instanceof ListView)return (ListView)v;if(v instanceof ViewGroup)for(int i=0;i<((ViewGroup)v).getChildCount();i++){ListView l=list(((ViewGroup)v).getChildAt(i));if(l!=null)return l;}return null;}
     void key(int code)throws Exception{main(()->{h.dispatchKeyEvent(new KeyEvent(0,code));h.dispatchKeyEvent(new KeyEvent(1,code));});waitForIdleSync();}
-    public void onCreate(Bundle b){super.onCreate(b);start();}
+    boolean benchmark;
+    public void onCreate(Bundle b){super.onCreate(b);benchmark="true".equals(b.getString("benchmark"));start();}
+    void benchmarkSort() throws Exception{
+        java.util.Random random=new java.util.Random(451);
+        String[] names={"夜曲","旅行","下雨","风","晴天","山海","海浪","Echo","7 Days"};
+        for(int count:new int[]{2000,10000}){
+            java.util.ArrayList<Track> source=new java.util.ArrayList<>();
+            for(int i=0;i<count;i++)source.add(new Track(new JSONObject().put("title",names[random.nextInt(names.length)]+random.nextInt(count))));
+            java.util.ArrayList<Track> before=new java.util.ArrayList<>(source),after=new java.util.ArrayList<>(source);
+            java.text.Collator collator=java.text.Collator.getInstance(java.util.Locale.CHINA);
+            long start=SystemClock.elapsedRealtime();
+            java.util.Collections.sort(before,(a,b)->{
+                int cmp=Integer.compare(Home.indexRank(a.title()),Home.indexRank(b.title()));
+                if(cmp==0)cmp=collator.compare(a.title(),b.title());
+                return cmp==0?collator.compare(a.title(),b.title()):cmp;
+            });
+            long middle=SystemClock.elapsedRealtime();
+            h.sortTracks(after);
+            long end=SystemClock.elapsedRealtime();
+            check(before.equals(after),count+" same order; baseline="+(middle-start)+"ms current="+(end-middle)+"ms");
+        }
+    }
     public void onStart(){Bundle result=new Bundle();try{
         h=(Home)startActivitySync(new Intent(getTargetContext(),Home.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));setInTouchMode(false);
         for(int i=0;i<80;i++){boolean[] ready={false};main(()->ready[0]=h.libraryReady&&h.deck!=null&&h.deck.restored);if(ready[0])break;Thread.sleep(100);}
+        if(benchmark){main(()->{h.page="本地";h.getPreferences(0).edit().putInt("sort",0).commit();});benchmarkSort();result.putString("stream",report.toString());finish(-1,result);return;}
         main(()->{h.deck.pauseTrack();h.local.clear();for(int i=0;i<3;i++)h.local.add(new Track(new JSONObject().put("id","file:///remote-probe-"+i+".wav").put("title","Track "+i).put("duration",180000)));h.query="";h.group="";h.category="歌曲";h.go("本地");h.remoteUi.active=true;});waitForIdleSync();
+        main(()->{View theme=h.remoteUi.find("theme");check(theme!=null,"theme control visible");theme.requestFocus();theme.performClick();});waitForIdleSync();
+        main(()->{View theme=h.remoteUi.find("theme");check(theme!=null&&theme.hasFocus(),"theme switch keeps remote focus");theme.performClick();});waitForIdleSync();
         main(()->{ListView l=list(h.root);l.requestFocus();l.setSelection(1);});waitForIdleSync();
         main(()->{ListView l=list(h.root);check(!l.getChildAt(0).hasFocusable(),"row children do not steal focus");h.render();});waitForIdleSync();
         main(()->check(list(h.root).hasFocus()&&list(h.root).getSelectedItemPosition()==1,"stable song focus restored after render: position="+list(h.root).getSelectedItemPosition()+" focus="+list(h.root).hasFocus()));

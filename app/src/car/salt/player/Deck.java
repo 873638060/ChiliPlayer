@@ -33,7 +33,8 @@ public final class Deck extends Service {
     private Runnable prepareTimeout;
     private long waitForMountUntil;
     private final BroadcastReceiver storage=new BroadcastReceiver(){public void onReceive(Context c,Intent i){
-        if(SystemClock.elapsedRealtime()<waitForMountUntil&&current()!=null&&!current().remote()){
+        SourceAccess.clearRoutes();
+        if(Intent.ACTION_MEDIA_MOUNTED.equals(i.getAction())&&SystemClock.elapsedRealtime()<waitForMountUntil&&current()!=null&&!current().remote()){
             waitForMountUntil=0;Journal.event(Deck.this,"存储挂载完成，重试原歌曲");resumeTrack();
         }
     }};
@@ -48,7 +49,7 @@ public final class Deck extends Service {
     public void onCreate(){super.onCreate();
         audioManager=(AudioManager)getSystemService(AUDIO_SERVICE);
         registerReceiver(noisy,new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
-        IntentFilter filter=new IntentFilter(Intent.ACTION_MEDIA_MOUNTED);filter.addDataScheme("file");registerReceiver(storage,filter);
+        IntentFilter filter=new IntentFilter(Intent.ACTION_MEDIA_MOUNTED);filter.addAction(Intent.ACTION_MEDIA_UNMOUNTED);filter.addDataScheme("file");registerReceiver(storage,filter);
         java.io.File[] stale=getCacheDir().listFiles((dir,name)->(name.startsWith("playing-")||name.startsWith("softnet-")));if(stale!=null)for(java.io.File file:stale)file.delete();
         writer.execute(()->{ArrayList<Track> loaded=new ArrayList<>();int selected=0,position=0,playMode=1;String rev=UUID.randomUUID().toString(),error="";JSONArray next=new JSONArray(),past=new JSONArray();
             try{byte[] bytes=Store.read(this,"deck-snapshot");
@@ -132,7 +133,7 @@ public final class Deck extends Service {
         try{SoftPlayer player=new SoftPlayer(this);audio=player;
             player.setAudioStreamType(AudioManager.STREAM_MUSIC);
             player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);
-            player.setOnPreparedListener(p->{if(audio!=p)return;if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);ready=true;if(localCopy!=null)Journal.event(this,"兼容路径播放成功：原路径读取或解码兼容问题已绕过");try{if(p.getDuration()>0){track.data.put("duration",p.getDuration());saveList();}}catch(Exception ignored){}refreshGain();p.setDucking(ducked);Journal.event(this,"音频已就绪，时长 "+p.getDuration()+" ms");if(mark>0)p.seekTo(mark);if(want&&!focusPaused)p.start();else p.pause();state();});
+            player.setOnPreparedListener(p->{if(audio!=p)return;if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);ready=true;if(localCopy!=null)Journal.event(this,"兼容路径播放成功：原路径读取或解码兼容问题已绕过");try{if(p.getDuration()>0 && p.getDuration()!=track.data.optInt("duration",0)){track.data.put("duration",p.getDuration());saveList();}}catch(Exception ignored){}refreshGain();p.setDucking(ducked);Journal.event(this,"音频已就绪，时长 "+p.getDuration()+" ms");if(mark>0)p.seekTo(mark);if(want&&!focusPaused)p.start();else p.pause();state();});
             player.setOnCompletionListener(p->{if(p==audio)step(1,true);});
             player.setOnErrorListener((p,w,x)->{if(p==audio){playbackProblem=p.failureReason();Journal.event(this,"播放失败分类="+playbackProblem+"，阶段=prepare/play，输入="+(localCopy==null?"原始来源":"已复制本地文件")+"，what="+w+" extra="+x);fallback(track);}return true;});
             if(track.remote())player.setDataSource(Server.load(this).stream(track));

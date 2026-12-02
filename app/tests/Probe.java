@@ -71,6 +71,14 @@ public class Probe extends Instrumentation {
                 return com.un4seen.bass.BASS.BASS_ChannelBytes2Seconds(handle,pos)>=5.9;
             },"actual native playback position seeks while paused");
             check(h.deck.mark>=5900,"immediate pause retains requested position");
+            NetworkAudio chunked=new NetworkAudio(c,"http://127.0.0.1:18053/unknown-length");
+            try{
+                long before=android.os.SystemClock.elapsedRealtime();
+                check(chunked.FILELENPROC(null)==0,"unknown length reported");
+                check(android.os.SystemClock.elapsedRealtime()-before<3000,"unknown length does not wait for EOF");
+                check(!chunked.FILESEEKPROC(100000,null),"unbuffered seek refused");
+                check(chunked.FILEREADPROC(java.nio.ByteBuffer.allocate(4),4,null)==4,"stream reads available bytes");
+            }finally{chunked.close();}
             NetworkAudio net=new NetworkAudio(c,Server.load(c).stream(h.remote.isEmpty()?new Track(new JSONObject().put("id","s1").put("server",Server.load(c).account())):h.remote.get(0)));
             try{
                 check(net.FILELENPROC(null)>0,"network length available");

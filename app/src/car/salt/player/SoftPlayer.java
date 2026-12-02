@@ -68,7 +68,7 @@ final class SoftPlayer {
                 opened=context.getContentResolver().openFileDescriptor(candidate,"r");
                 if(opened==null)throw new FileNotFoundException();
                 android.system.Os.lseek(opened.getFileDescriptor(),0,android.system.OsConstants.SEEK_CUR);
-                descriptor=opened;return;
+                descriptor=opened;SourceAccess.remember(source,candidate);return;
             }catch(Exception ex){if(opened!=null)try{opened.close();}catch(IOException ignored){}last=ex;}
         }
         throw new IOException("文件读取或定位失败，需要兼容复制",last);
@@ -79,12 +79,21 @@ final class SoftPlayer {
         worker.execute(()->{
             try{
                 if(released)return;
-                if(!"http".equals(source.getScheme())&&!"https".equals(source.getScheme()))openDescriptor();
+                if(!"http".equals(source.getScheme())&&!"https".equals(source.getScheme())){
+                    try{openDescriptor();}catch(IOException unreadable){main.post(()->error(PlaybackFailure.exception(unreadable,"打开数据源"),-1));return;}
+                }
                 if(released)return;
                 int flags=BASS.BASS_SAMPLE_FLOAT|BASS.BASS_ASYNCFILE;
                 int opened;
                 if(descriptor!=null)opened=BASS.BASS_StreamCreateFile(descriptor,0,0,flags);
-                else {NetworkAudio input=new NetworkAudio(context,source.toString());network=input;if(released){input.close();return;}opened=BASS.BASS_StreamCreateFileUser(BASS.STREAMFILE_NOBUFFER,flags,input,null);}
+                else {
+                    NetworkAudio input=new NetworkAudio(context,source.toString());network=input;
+                    if(released){input.close();return;}
+                    boolean unknown=input.FILELENPROC(null)==0;
+                    int system=unknown?BASS.STREAMFILE_BUFFER:BASS.STREAMFILE_NOBUFFER;
+                    int networkFlags=unknown?BASS.BASS_SAMPLE_FLOAT|BASS.BASS_STREAM_BLOCK:flags;
+                    opened=BASS.BASS_StreamCreateFileUser(system,networkFlags,input,null);
+                }
                 if(opened==0){int code=BASS.BASS_ErrorGetCode();main.post(()->error("音频打开失败：读取、编码或容器问题（BASS "+code+"）",code));return;}
                 stream=opened;
                 if(released)return;

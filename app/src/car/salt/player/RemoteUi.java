@@ -60,6 +60,7 @@ final class RemoteUi {
         StateListDrawable d=new StateListDrawable();d.addState(new int[]{android.R.attr.state_focused},focused);d.addState(new int[]{},new ColorDrawable(Color.TRANSPARENT));return d;
     }
     String label(View v){
+        if(v instanceof FrameLayout && "theme".equals(v.getTag()))return "theme";
         if(v==home.playIcon)return "播放暂停";
         if(v.getContentDescription()!=null)return v.getContentDescription().toString();
         if(v instanceof TextView)return ((TextView)v).getText().toString();
@@ -82,7 +83,7 @@ final class RemoteUi {
     }
     void install(int color){
         root=home.root;screen=scope();keys.clear();touchFocus.clear();bind(root,"root",color);
-        View target=root;target.post(()->{if(root==target)restore();});
+        View target=root;target.post(()->{if(root==target && active)restore();});
     }
     View find(String key){for(Map.Entry<View,String> e:keys.entrySet())if(e.getValue().equals(key)&&e.getKey().isEnabled()&&e.getKey().isShown())return e.getKey();return null;}
     void restore(){
@@ -91,10 +92,19 @@ final class RemoteUi {
         if(next==null)for(View v:keys.keySet())if(v instanceof ListView&&((ListView)v).getCount()>0){next=v;break;}
         if(next==null)next=find("设置与日志");
         if(next==null)next=find("返回曲库");
-        if(next!=null){next.setFocusableInTouchMode(true);touchFocus.add(next);next.requestFocusFromTouch();if(next instanceof ListView){ListView list=(ListView)next;String id=songs.get(screen);int position=0;
-            for(int i=0;i<list.getCount();i++){Object item=list.getItemAtPosition(i);if(item instanceof Track&&home.trackKey((Track)item).equals(id)){position=i;break;}}
-            if(list.getCount()>0)list.setSelection(position);
-        }}
+        if(next==null)return;
+        ListView list=next instanceof ListView?(ListView)next:null;
+        int first=list==null?0:list.getFirstVisiblePosition();
+        int top=list==null||list.getChildCount()==0?0:list.getChildAt(0).getTop();
+        next.setFocusableInTouchMode(true);touchFocus.add(next);next.requestFocusFromTouch();
+        if(list==null||list.getCount()==0)return;
+        String id=songs.get(screen);
+        if(id!=null)for(int i=0;i<list.getCount();i++){
+            Object item=list.getItemAtPosition(i);
+            if(item instanceof Track&&home.trackKey((Track)item).equals(id)){list.setSelection(i);return;}
+        }
+        if(list.getSelectedItemPosition()<first||list.getSelectedItemPosition()>list.getLastVisiblePosition())
+            list.setSelectionFromTop(first,top);
     }
     boolean key(KeyEvent event){
         int code=event.getKeyCode();boolean direction=code>=KeyEvent.KEYCODE_DPAD_UP&&code<=KeyEvent.KEYCODE_DPAD_RIGHT;

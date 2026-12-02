@@ -55,16 +55,7 @@ final class Library {
                     if(lower.endsWith(".lrc")){lyrics.put(lower.substring(0,lower.length()-4),uri);continue;}
                     if(!lower.matches(".*\\.(mp3|flac|wav|ape|ogg|m4a|aac|opus)"))continue;
                     long size=rows.getLong(3),mtime=rows.getLong(4); Track cached=old.get(uri);
-                    JSONObject data;
-                    if(cached!=null && mtime!=0 && cached.data.optLong("mtime")==mtime && cached.data.optLong("size")==size)
-                        data=new JSONObject(cached.data.toString());
-                    else {
-                        data=new JSONObject();data.put("title",name.substring(0,name.lastIndexOf('.')));
-                        MediaMetadataRetriever meta=new MediaMetadataRetriever();
-                        try{SourceAccess.metadata(c,meta,Uri.parse(uri));
-                            tag(data,meta,"title",7);tag(data,meta,"artist",2);tag(data,meta,"album",1);tag(data,meta,"duration",9);}
-                        catch(Exception ignored){}finally{try{meta.release();}catch(Exception ignored){}}
-                    }
+                    JSONObject data=metadata(c,Uri.parse(uri),name,size,mtime,cached);
                     data.put("id",uri).put("file",name).put("folder",dir.path.isEmpty()?"/":dir.path).put("size",size).put("mtime",mtime);
                     data.put("documentId",doc).put("tree",tree.toString());
                     if("com.android.externalstorage.documents".equals(tree.getAuthority())&&doc.indexOf(':')>0){int colon=doc.indexOf(':');data.put("volume",doc.substring(0,colon)).put("relativePath",doc.substring(colon+1));}
@@ -99,15 +90,13 @@ final class Library {
                 String name=file.getName(),lower=name.toLowerCase(Locale.ROOT),id=Uri.fromFile(file).toString();
                 if(lower.endsWith(".lrc")){lyrics.put(lower.substring(0,lower.length()-4),id);continue;}
                 if(!lower.matches(".*\\.(mp3|flac|wav|ape|ogg|m4a|aac|opus)"))continue;
-                if(!file.canRead())throw new IOException("音乐文件不可读");
-                long size=file.length(),mtime=file.lastModified();Track cached=old.get(id);JSONObject data;
-                if(cached!=null&&mtime!=0&&cached.data.optLong("mtime")==mtime&&cached.data.optLong("size")==size)data=new JSONObject(cached.data.toString());
-                else{
-                    data=new JSONObject().put("title",name.substring(0,name.lastIndexOf('.')));
-                    MediaMetadataRetriever meta=new MediaMetadataRetriever();
-                    try{SourceAccess.metadata(c,meta,Uri.fromFile(file));tag(data,meta,"title",7);tag(data,meta,"artist",2);tag(data,meta,"album",1);tag(data,meta,"duration",9);}
-                    catch(Exception ignored){}finally{try{meta.release();}catch(Exception ignored){}}
+                Track cached=old.get(id);
+                if(!file.canRead()){
+                    if(cached!=null)here.add(new Track(new JSONObject(cached.data.toString())));
+                    continue;
                 }
+                long size=file.length(),mtime=file.lastModified();
+                JSONObject data=metadata(c,Uri.fromFile(file),name,size,mtime,cached);
                 data.put("id",id).put("file",name).put("folder",dir.equals(root)?"/":dir.getPath().substring(prefix.length())+"/")
                     .put("tree",tree.toString()).put("size",size).put("mtime",mtime);
                 here.add(new Track(data));
@@ -116,6 +105,40 @@ final class Library {
         }
         if(found.isEmpty()&&!previous.isEmpty())throw new EmptyFolder();
         Collections.sort(found,(a,b)->a.title().compareToIgnoreCase(b.title()));return found;
+    }
+    static boolean fileTitle(String title,String name){
+        int dot=name.lastIndexOf('.');
+        return title.equals(name)||(dot>0&&title.equals(name.substring(0,dot)));
+    }
+    static JSONObject metadata(Context c,Uri uri,String name,long size,long mtime,Track cached)throws Exception {
+        String stem=name.substring(0,name.lastIndexOf('.'));
+        boolean same=cached!=null && mtime!=0 && cached.data.optLong("mtime")==mtime && cached.data.optLong("size")==size;
+        JSONObject data=same?new JSONObject(cached.data.toString()):new JSONObject();
+        if(same && data.has("titleSource") && !data.optString("titleSource").equals("retry"))return data;
+        if(same && !data.has("titleSource") && !cached.title().isEmpty() && !fileTitle(cached.title(),name)){
+            data.put("titleSource","tag");
+            return data;
+        }
+        boolean readOk=false;
+        data.remove("title");
+        MediaMetadataRetriever meta=new MediaMetadataRetriever();
+        try{
+            SourceAccess.metadata(c,meta,uri);
+            tag(data,meta,"title",7);tag(data,meta,"artist",2);tag(data,meta,"album",1);tag(data,meta,"duration",9);
+            readOk=true;
+        }catch(Exception unavailable){}finally{try{meta.release();}catch(Exception ignored){}}
+        String title=data.optString("title").trim();
+        String lower=name.toLowerCase(Locale.ROOT);
+        if((title.isEmpty()||fileTitle(title,name)) && (lower.endsWith(".mp3")||lower.endsWith(".flac"))){
+            try(InputStream stream=SourceAccess.open(c,uri)){
+                String embedded=ReplayGain.read(stream,true).optString("title").trim();
+                if(!embedded.isEmpty()){title=embedded;readOk=true;}
+                else if(fileTitle(title,name))title="";
+            }catch(IOException unavailable){readOk=false;}
+        }
+        data.put("title",title.isEmpty()?stem:title);
+        data.put("titleSource",!readOk&&(title.isEmpty()||fileTitle(title,name))?"retry":title.isEmpty()?"filename":"tag");
+        return data;
     }
     static void tag(JSONObject data,MediaMetadataRetriever meta,String key,int field) throws JSONException {
         String value=meta.extractMetadata(field);if(value!=null&&!value.isEmpty())data.put(key,value);
