@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="blue_grey">#617884</color>
+    <color name="accent_day">#4C626E</color>
+    <color name="accent_night">#B1C5CF</color>
+    <color name="paper_day">#F3F6F7</color>
+    <color name="paper_night">#182126</color>
+    <style name="PlayerDay" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/accent_day</item>
+        <item name="android:windowBackground">@color/paper_day</item>
+        <item name="android:alertDialogTheme">@style/PlayerDialogDay</item>
+    </style>
+    <style name="PlayerNight" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">@color/accent_night</item>
+        <item name="android:windowBackground">@color/paper_night</item>
+        <item name="android:alertDialogTheme">@style/PlayerDialogNight</item>
+    </style>
+    <style name="PlayerDialogDay" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">@color/accent_day</item>
+    </style>
+    <style name="PlayerDialogNight" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">@color/accent_night</item>
+    </style>
+</resources>

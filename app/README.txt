@@ -1,8 +1,8 @@
-轻椒音乐 / ChiliPlayer 0.5.0
+轻椒音乐 / ChiliPlayer 0.5.3
 当前唯一活动源码目录：app/。统一ARM32＋ARM64，无独立系统/软解版本线。
 
-安装：dist/ChiliPlayer-0.5.0.apk，1,267,410 字节，Android 6.0/API 23起。
-与原0.3.7.5同包名car.salt.player、同证书，已验证覆盖升级保留测试数据。
+安装包位于项目根目录 dist/ChiliPlayer-0.5.3.apk，1,271,506 字节，Android 6.0/API 23 起。
+0.5.3 / 27 与原版同包名 car.salt.player、同证书，v1/v2/v3 和 ZIP 对齐已核验。该版尚未实测覆盖安装。
 旧car.salt.soft实验包是另一应用，其数据不会自动迁入；历史源码与交付物已移到 ../_archive/2026-11-27/，详见该目录的清理清单。
 发布详情与最新验证状态见 ../更新日志.md 和 ../README.md；编译前必须重读这些文件及 version.json，并检查 dist 最新正式 APK 实际版本，不能依据旧聊天版本编译。版本规则见 VERSIONING.txt。
 
@@ -27,9 +27,11 @@
 运行 am instrument -w -r 可读取原始返回码，成功为 INSTRUMENTATION_CODE: -1。
 覆盖升级测试可通过 -e version <版本名> -e code <升级序号> 指定每个阶段预期版本。
 
-Android 6 ARM32运行回归已通过。ARM64仅完成静态库检查，未在64位设备运行；未做真实车机性能或混音测试。
+0.5.2 统一蓝灰昼夜主题、曲库工具栏与播放键层级，并为双语歌词增加字号层级和静态渐变背景。Android 6 / 9 离线回归共通过 15 项，记录位于 ../build/review-0.5.2/offline-ui.log，两种尺寸的渲染截图位于 ../build/review-0.5.2/screens/。设备测试源码已编译。ADB 服务启动失败，覆盖升级、实际音频播放和车机帧耗时仍待验证。
+0.5.1 历史离线界面回归记录位于 ../build/review-0.5.1/offline-ui.log。
 0.5.0 验证记录：../build/review-0.5.0/。0.4.0 历史验证：tests/verification-0.4.0/。
-当前 0.5.0 APK SHA256：b60382cba887cc531a42c1211be2514393420e852ef08d4023a3e629414803a5
+0.5.3 修复系统媒体通知和媒体会话缺少封面。Android 6 / 9 / 13 的离线封面测试 14 项通过，原有界面回归 15 项通过。测试记录见 ../build/review-0.5.3/artwork-tests.log 和 ../build/review-0.5.3/offline-ui.log。ADB 服务启动失败，设备安装、实际音频播放和车机通知面板显示仍待真机确认。
+当前 0.5.3 APK SHA256：a3e17d30b21cd43c172c40fa659bd395de6427b6796840ea8c9e42bb4b3bb057
 
 0.4.1 新增目录扫描回归：car.salt.unifiedprobe/car.salt.player.FolderProbe，仅创建独立测试目录，不重写账号和曲库。已在 Android 6 ARM32 模拟器通过。
 

@@ -2,6 +2,7 @@ package car.salt.player;
 
 import android.app.*;
 import android.content.*;
+import android.graphics.Bitmap;
 import android.media.*;
 import android.media.session.*;
 import android.net.Uri;
@@ -39,7 +40,18 @@ public final class Deck extends Service {
         }
     }};
     private MediaSession session;
+    private final java.util.concurrent.ExecutorService artworkReader=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private java.util.concurrent.Future<?> artworkTask;
+    private String artworkKey;
+    private int artworkRequest;
+    private long retryArtworkAfter;
+    private boolean retriedArtwork;
+    private Bitmap artwork,defaultArtwork,publishedArtwork;
+    private Track publishedTrack;
+    private MediaMetadata publishedMetadata;
+    private boolean notificationShown,notificationPlaying;
     private final Handler clock=new Handler();
+    private final Runnable retryArtwork=()->{if(!destroyed && want)updateArtwork(current());};
     Runnable change;
     private final Random random=new Random();
     private final Runnable checkpoint=new Runnable(){public void run(){if(ready&&playing())saveMark();clock.postDelayed(this,3000);}};
@@ -87,7 +99,7 @@ public final class Deck extends Service {
     void shift(ArrayDeque<Integer> values,int at,int delta){ArrayDeque<Integer> copy=new ArrayDeque<>(values);values.clear();for(int n:copy){if(delta<0&&n==at)continue;values.add(n>=at?n+delta:n);}}
     void insert(Track t){if(!restored)return;if(queue.isEmpty()){queue.add(t);index=0;mark=0;}else{int at=index+1;shift(explicitNext,at,1);shift(history,at,1);queue.add(at,t);explicitNext.addFirst(at);}saveList();state();}
     void remove(int n){if(!restored||n<0||n>=queue.size())return;mark=position();boolean active=n==index;
-        queue.remove(n);shift(explicitNext,n,-1);shift(history,n,-1);if(n<index)index--;if(active){release();mark=0;want=false;abandonFocus();index=Math.min(index,Math.max(0,queue.size()-1));stopForeground(true);}
+        queue.remove(n);shift(explicitNext,n,-1);shift(history,n,-1);if(n<index)index--;if(active){release();mark=0;want=false;abandonFocus();index=Math.min(index,Math.max(0,queue.size()-1));stopForeground(true);notificationShown=false;}
         saveList();state();}
     void select(int n){if(!restored||n<0||n>=queue.size())return;if(n!=index){history.addLast(index);while(history.size()>256)history.removeFirst();}activate(n);}
     void activate(int n){release();index=n;mark=0;saveMark();resumeTrack();}
@@ -164,7 +176,7 @@ public final class Deck extends Service {
     void failed(Track t){failed(t,"文件暂不可读，请检查存储授权或等待U盘挂载");}
     void failed(Track t,String reason){if(ready)try{saveMark();}catch(Exception ignored){}release();want=false;abandonFocus();
         if(!t.remote())waitForMountUntil=SystemClock.elapsedRealtime()+90000;
-        Journal.event(this,"播放最终失败："+reason);message=reason;stopForeground(true);state();}
+        Journal.event(this,"播放最终失败："+reason);message=reason;stopForeground(true);notificationShown=false;state();}
     void release(){if(prepareTimeout!=null){clock.removeCallbacks(prepareTimeout);prepareTimeout=null;}appliedGainDb=0;releaseGain();generation++;waitForMountUntil=0;loading=false;copied=false;ready=false;if(audio!=null){audio.release();audio=null;}if(cached!=null){cached.delete();cached=null;}}
     void releaseGain(){}
     void refreshGain(){
@@ -185,24 +197,90 @@ public final class Deck extends Service {
         catch(Exception ex){appliedGainDb=0;player.setGain(0);Journal.event(this,"ReplayGain 不可用 · "+ex.getClass().getSimpleName());}
     }
     PendingIntent command(String a,int code){return PendingIntent.getService(this,code,new Intent(this,Deck.class).setAction(a),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);}
+    private void updateArtwork(Track track){
+        String key=track==null?null:CoverArt.key(track);
+        if(!Objects.equals(artworkKey,key)){
+            artworkRequest++;
+            if(artworkTask!=null)artworkTask.cancel(true);
+            clock.removeCallbacks(retryArtwork);
+            artworkTask=null;
+            artworkKey=key;
+            artwork=null;
+            retryArtworkAfter=0;
+            retriedArtwork=false;
+        }
+        if(key==null || artworkTask!=null || artwork!=null || SystemClock.elapsedRealtime()<retryArtworkAfter)return;
+        final int request=++artworkRequest;
+        artworkTask=artworkReader.submit(()->{
+            Bitmap image;
+            boolean failed=false;
+            try{image=CoverArt.read(this,track,256);}
+            catch(Exception ignored){image=null;failed=true;}
+            final Bitmap result=image;
+            final boolean retry=failed;
+            clock.post(()->{
+                if(destroyed || request!=artworkRequest)return;
+                artworkTask=null;
+                artwork=result;
+                if(result==null){
+                    retryArtworkAfter=retry?SystemClock.elapsedRealtime()+15000:Long.MAX_VALUE;
+                    if(retry && want && !retriedArtwork){
+                        retriedArtwork=true;
+                        clock.postDelayed(retryArtwork,15000);
+                    }
+                    return;
+                }
+                publishMedia(current());
+            });
+        });
+    }
     void state(){
         Track t=current();
         long actions=PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_SKIP_TO_NEXT|PlaybackState.ACTION_SKIP_TO_PREVIOUS|PlaybackState.ACTION_SEEK_TO;
         int s=t==null?PlaybackState.STATE_STOPPED:playing()?PlaybackState.STATE_PLAYING:want&&!focusPaused?PlaybackState.STATE_BUFFERING:PlaybackState.STATE_PAUSED;
         session.setPlaybackState(new PlaybackState.Builder().setActions(actions).setState(s,position(),playing()?1f:0f).build());
-        if(t!=null){session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,t.title()).putString(MediaMetadata.METADATA_KEY_ARTIST,t.get("artist")).putLong(MediaMetadata.METADATA_KEY_DURATION,duration()).build());
-            NotificationManager nm=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);
-            Notification.Builder b;
-            if(Build.VERSION.SDK_INT>=26){nm.createNotificationChannel(new NotificationChannel("music","音乐播放",NotificationManager.IMPORTANCE_LOW));b=new Notification.Builder(this,"music");}else b=new Notification.Builder(this);
-            Notification n=b.setSmallIcon(android.R.drawable.ic_media_play).setContentTitle(t.title()).setContentText(t.get("artist"))
+        updateArtwork(t);
+        publishMedia(t);
+        if(change!=null)change.run();
+    }
+    private void publishMedia(Track t){
+        NotificationManager nm=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);
+        if(t==null){
+            session.setMetadata(null);
+            publishedTrack=null;publishedMetadata=null;publishedArtwork=null;
+            notificationShown=false;nm.cancel(7);
+            return;
+        }
+        if(defaultArtwork==null)defaultArtwork=CoverArt.placeholder(this);
+        Bitmap cover=artwork!=null?artwork:defaultArtwork;
+        int length=duration();
+        String title=t.title(),artist=t.get("artist"),album=t.get("album");
+        boolean changed=publishedTrack!=t || publishedArtwork!=cover
+                || publishedMetadata.getLong(MediaMetadata.METADATA_KEY_DURATION)!=length
+                || !title.equals(publishedMetadata.getString(MediaMetadata.METADATA_KEY_TITLE))
+                || !artist.equals(publishedMetadata.getString(MediaMetadata.METADATA_KEY_ARTIST))
+                || !album.equals(publishedMetadata.getString(MediaMetadata.METADATA_KEY_ALBUM));
+        if(changed){
+            publishedMetadata=new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,title)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST,artist).putString(MediaMetadata.METADATA_KEY_ALBUM,album)
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION,length)
+                    .putBitmap(MediaMetadata.METADATA_KEY_ART,cover).putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART,cover).build();
+            session.setMetadata(publishedMetadata);
+            publishedTrack=t;publishedArtwork=cover;
+        }
+        if(!want && !ready && !notificationShown)return;
+        if(!changed && notificationShown && notificationPlaying==want)return;
+        Notification.Builder b;
+        if(Build.VERSION.SDK_INT>=26){nm.createNotificationChannel(new NotificationChannel("music","音乐播放",NotificationManager.IMPORTANCE_LOW));b=new Notification.Builder(this,"music");}else b=new Notification.Builder(this);
+        Notification n=b.setSmallIcon(android.R.drawable.ic_media_play).setLargeIcon(cover).setOnlyAlertOnce(true)
+              .setContentTitle(title).setContentText(artist)
               .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,Home.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT))
               .addAction(want?android.R.drawable.ic_media_pause:android.R.drawable.ic_media_play,want?"暂停":"播放",command("toggle",1))
               .addAction(android.R.drawable.ic_media_next,"下一首",command("next",2))
               .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0,1)).build();
-            if(want)startForeground(7,n);else if(ready)nm.notify(7,n);
-        }else{session.setMetadata(null);((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).cancel(7);}
-        if(change!=null)change.run();
+        if(want)startForeground(7,n);else nm.notify(7,n);
+        notificationShown=true;notificationPlaying=want;
     }
-    public void onDestroy(){destroyed=true;unregisterReceiver(storage);unregisterReceiver(noisy);clock.removeCallbacksAndMessages(null);saveMark();release();abandonFocus();reader.shutdownNow();session.release();stopForeground(true);super.onDestroy();}
+    public void onDestroy(){destroyed=true;artworkReader.shutdownNow();unregisterReceiver(storage);unregisterReceiver(noisy);clock.removeCallbacksAndMessages(null);saveMark();release();abandonFocus();reader.shutdownNow();session.release();stopForeground(true);super.onDestroy();}
 }
 

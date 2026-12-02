@@ -10,6 +10,7 @@ final class Track {
     String id() { return get("id"); }
     String title() { return get("title"); }
     boolean remote() { return !get("server").isEmpty(); }
+    String mediaKey() { return remote() ? get("server")+"|"+id() : id()+"|"+get("size")+"|"+get("mtime"); }
     static JSONArray pack(List<Track> list) {
         JSONArray a=new JSONArray();
         for (Track t:list) a.put(t.data);

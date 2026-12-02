@@ -98,7 +98,8 @@ public class SystemMergeProbe extends Instrumentation {
         Thread.sleep(500);runOnMainSync(()->{try{java.lang.reflect.Field field=Deck.class.getDeclaredField("prepareTimeout");field.setAccessible(true);((Runnable)field.get(h.deck)).run();}catch(Exception e){throw new RuntimeException(e);}});
         check(!h.deck.want&&h.deck.message.contains("超时"),"preparation deadline reports timeout");
         runOnMainSync(()->{h.local.clear();h.local.add(a);h.go("本地");
-            android.view.View random=described(h.root,"随机播放"),sort=described(h.root,"排序");check(random.getLayoutParams().width==sort.getLayoutParams().width&&random.getLayoutParams().height==sort.getLayoutParams().height,"shuffle and sort buttons use same size");
+            android.view.View random=described(h.root,"随机播放"),sort=described(h.root,"排序");
+            check(random.getParent()==sort.getParent()&&random.getMinimumWidth()>=h.dp(48)&&random.getLayoutParams().height==sort.getLayoutParams().height,"one toolbar with full-size shuffle and sort targets");
             check(described(h.bar,"下一首")!=null&&described(h.bar,"播放队列")==null,"bottom bar replaces queue with next");
             h.deck.replace(Arrays.asList(a,b),0);h.deck.mode=0;described(h.bar,"下一首").performClick();check(h.deck.index==1,"bottom next button advances playback");h.deck.pauseTrack();
         });
