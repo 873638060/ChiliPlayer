@@ -26,7 +26,7 @@ final class SoftPlayer {
     private Prepared prepared;private Complete complete;private Failed failed;
     private Uri source;private ParcelFileDescriptor descriptor;
     private volatile NetworkAudio network;
-    private double gain;private boolean ducked;
+    private double gain;
     private PowerManager.WakeLock wake;
     private String reason="软解失败，尚未确定原因";
     private final Runnable timeout=()->error("软解打开或缓冲超时",-110);
@@ -60,18 +60,23 @@ final class SoftPlayer {
         source=uri;
     }
     private void openDescriptor()throws Exception{
-        Exception last=null;
-        for(Uri candidate:SourceAccess.candidates(context,source)){
+        SourceAccess.Attempt attempt=new SourceAccess.Attempt(context,source);
+        for(Uri candidate:attempt.candidates){
             if(released)return;
             ParcelFileDescriptor opened=null;
             try{
                 opened=context.getContentResolver().openFileDescriptor(candidate,"r");
                 if(opened==null)throw new FileNotFoundException();
                 android.system.Os.lseek(opened.getFileDescriptor(),0,android.system.OsConstants.SEEK_CUR);
-                descriptor=opened;SourceAccess.remember(source,candidate);return;
-            }catch(Exception ex){if(opened!=null)try{opened.close();}catch(IOException ignored){}last=ex;}
+                descriptor=opened;attempt.remember(context,candidate,true);return;
+            }catch(Exception ex){
+                if(opened!=null)try{opened.close();}catch(IOException ignored){}
+                attempt.failed(candidate,opened==null?"打开":"定位",ex);
+            }
         }
-        throw new IOException("文件读取或定位失败，需要兼容复制",last);
+        SourceAccess.Unavailable error=attempt.unavailable();
+        Journal.event(context,"本地音频描述符不可用 · "+error.details);
+        throw error;
     }
     void prepareAsync(){
         if(source==null)throw new IllegalStateException("missing source");
@@ -118,7 +123,9 @@ final class SoftPlayer {
     int getDuration(){return millis(BASS.BASS_ChannelGetLength(stream,BASS.BASS_POS_BYTE));}
     private int millis(long bytes){if(released||stream==0||bytes<0)return 0;return (int)Math.max(0,Math.min(Integer.MAX_VALUE,BASS.BASS_ChannelBytes2Seconds(stream,bytes)*1000));}
     void setGain(double db){gain=Double.isNaN(db)||Double.isInfinite(db)?0:Math.max(-60,Math.min(20,db));if(notified)applyGain();}
-    void setDucking(boolean value){ducked=value;if(notified&&!released)BASS.BASS_ChannelSetAttribute(stream,BASS.BASS_ATTRIB_VOL,ducked?0.2f:1f);}
+    boolean setDucking(boolean value){
+        return notified&&!released&&!errored&&BASS.BASS_ChannelSetAttribute(stream,BASS.BASS_ATTRIB_VOL,value?0.2f:1f);
+    }
     private void applyGain(){if(!BASS.BASS_ChannelSetAttribute(stream,BASS.BASS_ATTRIB_VOLDSP,(float)Math.pow(10,gain/20)))throw new IllegalStateException("PCM gain unavailable");}
     private final Runnable monitor=new Runnable(){public void run(){if(released||errored)return;if(network!=null&&network.failed()){error("网络音频读取失败",-1);return;}if(!logged&&blocks.get()>0){logged=true;Journal.event(context,"实际软件解码输出：PCM 音频块="+blocks.get()+"；BASS 原生 DSP 回调");}if(started)main.postDelayed(this,250);}};
     int decodedFrames(){return blocks.get();}

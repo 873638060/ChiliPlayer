@@ -18,6 +18,23 @@ final class Glyph extends Drawable {
         paint.setStrokeCap(Paint.Cap.ROUND);
         path.rewind();
         switch(kind){
+            case "songs":
+                canvas.drawOval(2,15,9,21,paint);canvas.drawOval(13,12,20,18,paint);
+                canvas.drawLine(8,18,8,6,paint);canvas.drawLine(19,15,19,3,paint);
+                canvas.drawLine(8,6,19,3,paint);break;
+            case "scan":
+                for(int i=0;i<4;i++){
+                    canvas.save();canvas.rotate(i*90,12,12);
+                    canvas.drawLine(3,8,3,3,paint);canvas.drawLine(3,3,8,3,paint);canvas.restore();
+                }
+                canvas.drawLine(5,12,19,12,paint);break;
+            case "server":
+                paint.setStyle(Paint.Style.STROKE);
+                for(int y=3;y<=13;y+=10){
+                    canvas.drawRoundRect(2,y,22,y+8,2,2,paint);canvas.drawCircle(6,y+4,0.8f,paint);
+                    canvas.drawLine(12,y+4,18,y+4,paint);
+                }
+                break;
             case "settings": paint.setStyle(Paint.Style.STROKE);canvas.drawCircle(12,12,6,paint);canvas.drawCircle(12,12,2,paint);for(int i=0;i<8;i++){canvas.save();canvas.rotate(i*45,12,12);canvas.drawLine(12,3,12,6,paint);canvas.restore();}break;
             case "select": paint.setStyle(Paint.Style.STROKE);canvas.drawRoundRect(3,3,21,21,2,2,paint);canvas.drawLine(7,12,10,15,paint);canvas.drawLine(10,15,17,8,paint);break;
             case "addNext": canvas.drawLine(3,7,12,7,paint);canvas.drawLine(3,12,12,12,paint);canvas.drawLine(3,17,9,17,paint);canvas.drawLine(18,11,18,21,paint);canvas.drawLine(13,16,23,16,paint);break;

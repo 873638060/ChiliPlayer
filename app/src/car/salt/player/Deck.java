@@ -32,11 +32,30 @@ public final class Deck extends Service {
     private boolean copied;
     private boolean loading;
     private Runnable prepareTimeout;
+    private static final int[] STORAGE_RETRY_MS={300,1000,2500};
+    private static final long STORAGE_MOUNT_WINDOW_MS=90000;
+    private static final int PREMATURE_END_TOLERANCE_MS=5000;
+    private long storageFailureAt=-1;
+    private int storageAttempts;
+    private boolean storageRetryPending;
     private long waitForMountUntil;
+    private SourceAccess.Unavailable pendingStorageSource;
+    private final Runnable storageRetryTask=()->retryStorage(false);
+    private final BroadcastReceiver shutdown=new BroadcastReceiver(){public void onReceive(Context c,Intent i){
+        if(!Intent.ACTION_SHUTDOWN.equals(i.getAction()))return;
+        if(want||ready||loading)pauseForStorageInterruption("","系统关机，已暂停并保留进度 ");
+    }};
     private final BroadcastReceiver storage=new BroadcastReceiver(){public void onReceive(Context c,Intent i){
         SourceAccess.clearRoutes();
-        if(Intent.ACTION_MEDIA_MOUNTED.equals(i.getAction())&&SystemClock.elapsedRealtime()<waitForMountUntil&&current()!=null&&!current().remote()){
-            waitForMountUntil=0;Journal.event(Deck.this,"存储挂载完成，重试原歌曲");resumeTrack();
+        StorageRoutes.Mount mount=StorageRoutes.observe(i);
+        if(mount==null)return;
+        boolean matches=pendingStorageSource!=null&&pendingStorageSource.matches(mount);
+        playbackEvent("存储事件："+mount.state+"，"+mount.label()+"，恢复请求="+(pendingStorageSource==null?"无":matches?"匹配":"其他卷"));
+        if(matches&&StorageRoutes.mounted(mount.state)){retryStorage(true);return;}
+        Track track=current();
+        if(StorageRoutes.unavailable(mount.state)&&!storageRetryPending&&(want||ready||loading)
+                &&track!=null&&!track.remote()&&SourceAccess.matchesMount(Deck.this,Uri.parse(track.id()),mount)){
+            pauseForStorageInterruption("存储卷已卸载，已保留播放进度","存储卷卸载，已暂停并保留进度 ");
         }
     }};
     private MediaSession session;
@@ -50,6 +69,8 @@ public final class Deck extends Service {
     private Track publishedTrack;
     private MediaMetadata publishedMetadata;
     private boolean notificationShown,notificationPlaying;
+    private boolean homeVisible,capsuleKeepsForeground;
+    private PlaybackCapsule capsule;
     private final Handler clock=new Handler();
     private final Runnable retryArtwork=()->{if(!destroyed && want)updateArtwork(current());};
     Runnable change;
@@ -61,7 +82,11 @@ public final class Deck extends Service {
     public void onCreate(){super.onCreate();
         audioManager=(AudioManager)getSystemService(AUDIO_SERVICE);
         registerReceiver(noisy,new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
-        IntentFilter filter=new IntentFilter(Intent.ACTION_MEDIA_MOUNTED);filter.addAction(Intent.ACTION_MEDIA_UNMOUNTED);filter.addDataScheme("file");registerReceiver(storage,filter);
+        registerReceiver(shutdown,new IntentFilter(Intent.ACTION_SHUTDOWN));
+        IntentFilter filter=new IntentFilter(Intent.ACTION_MEDIA_MOUNTED);
+        filter.addAction(Intent.ACTION_MEDIA_UNMOUNTED);filter.addAction(Intent.ACTION_MEDIA_EJECT);
+        filter.addAction(Intent.ACTION_MEDIA_REMOVED);filter.addAction(Intent.ACTION_MEDIA_BAD_REMOVAL);
+        filter.addDataScheme("file");registerReceiver(storage,filter);
         java.io.File[] stale=getCacheDir().listFiles((dir,name)->(name.startsWith("playing-")||name.startsWith("softnet-")));if(stale!=null)for(java.io.File file:stale)file.delete();
         writer.execute(()->{ArrayList<Track> loaded=new ArrayList<>();int selected=0,position=0,playMode=1;String rev=UUID.randomUUID().toString(),error="";JSONArray next=new JSONArray(),past=new JSONArray();
             try{byte[] bytes=Store.read(this,"deck-snapshot");
@@ -95,89 +120,274 @@ public final class Deck extends Service {
     void saveMark(){mark=position();persist(false);}
     void persist(boolean list){if(!restored)return;try{JSONObject snapshot=positionState();if(list)snapshot.put("queue",Track.pack(new ArrayList<>(queue)));writer.execute(()->{try{Store.save(this,list?"deck-snapshot":"deck-position",snapshot.toString().getBytes("UTF-8"));}catch(Exception e){Journal.event(this,"播放记录保存失败 · "+e.getClass().getSimpleName());clock.post(()->{if(!destroyed){message="播放记录尚未保存，请检查存储空间";state();}});}});}catch(Exception e){message="播放记录保存失败";}}
     void saveList(){revision=UUID.randomUUID().toString();persist(true);}
-    void replace(List<Track> tracks,int selected){if(tracks.isEmpty()||!restored)return;release();queue.clear();queue.addAll(tracks);explicitNext.clear();history.clear();index=Math.max(0,Math.min(selected,queue.size()-1));mark=0;saveList();resumeTrack();}
+    void replace(List<Track> tracks,int selected){if(tracks.isEmpty()||!restored)return;release();queue.clear();queue.addAll(tracks);explicitNext.clear();history.clear();index=Math.max(0,Math.min(selected,queue.size()-1));mark=0;saveList();resumeTrack("手动选曲");}
     void shift(ArrayDeque<Integer> values,int at,int delta){ArrayDeque<Integer> copy=new ArrayDeque<>(values);values.clear();for(int n:copy){if(delta<0&&n==at)continue;values.add(n>=at?n+delta:n);}}
     void insert(Track t){if(!restored)return;if(queue.isEmpty()){queue.add(t);index=0;mark=0;}else{int at=index+1;shift(explicitNext,at,1);shift(history,at,1);queue.add(at,t);explicitNext.addFirst(at);}saveList();state();}
     void remove(int n){if(!restored||n<0||n>=queue.size())return;mark=position();boolean active=n==index;
         queue.remove(n);shift(explicitNext,n,-1);shift(history,n,-1);if(n<index)index--;if(active){release();mark=0;want=false;abandonFocus();index=Math.min(index,Math.max(0,queue.size()-1));stopForeground(true);notificationShown=false;}
         saveList();state();}
-    void select(int n){if(!restored||n<0||n>=queue.size())return;if(n!=index){history.addLast(index);while(history.size()>256)history.removeFirst();}activate(n);}
-    void activate(int n){release();index=n;mark=0;saveMark();resumeTrack();}
+    void select(int n){select(n,"手动选曲");}
+    private void select(int n,String trigger){if(!restored||n<0||n>=queue.size())return;if(n!=index){history.addLast(index);while(history.size()>256)history.removeFirst();}activate(n,trigger);}
+    private void activate(int n,String trigger){release();index=n;mark=0;saveMark();resumeTrack(trigger);}
     void step(int delta,boolean finished){if(!restored||queue.isEmpty())return;
-        if(delta<0&&!history.isEmpty()){activate(history.removeLast());return;}
+        if(delta<0&&!history.isEmpty()){activate(history.removeLast(),"手动切歌");return;}
         int next=(index+delta+queue.size())%queue.size();
         if(delta>0&&!explicitNext.isEmpty())next=explicitNext.removeFirst();
         else if(finished&&mode==2)next=index;
         else if(mode==1&&queue.size()>1&&delta>0)next=(index+1+random.nextInt(queue.size()-1))%queue.size();
-        select(next);}
+        select(next,finished?"自动续播":"手动切歌");}
     void toggle(){if(want)pauseTrack();else resumeTrack();}
-    void pauseTrack(){waitForMountUntil=0;want=false;if(audio!=null)audio.pause();saveMark();abandonFocus();Journal.event(this,"暂停播放，进度 "+mark+" ms");stopForeground(false);state();}
+    void pauseTrack(){
+        if(storageFailureAt>=0){release();message="";}
+        else cancelStorageRetry();
+        want=false;if(audio!=null)audio.pause();saveMark();abandonFocus();Journal.event(this,"暂停播放，进度 "+mark+" ms");
+        if(!capsuleKeepsForeground)stopForeground(false);
+        state();
+    }
+    private void playbackEvent(String event){
+        Journal.event(this,event+" · 开机="+SystemClock.elapsedRealtime()+" ms");
+    }
     private boolean takeFocus(){
         if(hasFocus&&!focusPaused)return true;
-        if(audioManager.requestAudioFocus(focusListener,AudioManager.STREAM_MUSIC,AudioManager.AUDIOFOCUS_GAIN)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED)return false;
+        int result=audioManager.requestAudioFocus(focusListener,AudioManager.STREAM_MUSIC,AudioManager.AUDIOFOCUS_GAIN);
+        playbackEvent("音频焦点：申请媒体播放，结果="+(result==AudioManager.AUDIOFOCUS_REQUEST_GRANTED?"获准":"未获准"));
+        if(result!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED)return false;
         hasFocus=true;focusPaused=false;ducked=false;return true;
     }
-    private void abandonFocus(){hasFocus=false;focusPaused=false;ducked=false;audioManager.abandonAudioFocus(focusListener);if(audio!=null)audio.setDucking(false);}
+    private void abandonFocus(){
+        if(hasFocus||focusPaused||ducked)playbackEvent("音频焦点：释放");
+        hasFocus=false;focusPaused=false;ducked=false;
+        audioManager.abandonAudioFocus(focusListener);
+        if(audio!=null)audio.setDucking(false);
+    }
+    private void applyFocusVolume(boolean lower){
+        if(audio==null||!ready){
+            if(lower)playbackEvent("音频焦点：已标记降音，等待音频就绪");
+            return;
+        }
+        if(audio.setDucking(lower))playbackEvent("音频焦点："+(lower?"已应用降音，音乐通道增益 20%":"已恢复音乐通道增益至 100%"));
+        else playbackEvent("音频焦点："+(lower?"降音未应用":"音量恢复未应用"));
+    }
     void focusChanged(int change){
         if(destroyed||(!hasFocus&&!want))return;
-        if(change==AudioManager.AUDIOFOCUS_LOSS){hasFocus=false;pauseTrack();return;}
-        if(change==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT){focusPaused=true;if(audio!=null)audio.pause();saveMark();}
-        else if(change==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK){ducked=true;if(audio!=null)audio.setDucking(true);}
-        else if(change==AudioManager.AUDIOFOCUS_GAIN){hasFocus=true;focusPaused=false;ducked=false;if(audio!=null)audio.setDucking(false);if(want&&ready)audio.start();}
+        if(change==AudioManager.AUDIOFOCUS_LOSS){
+            playbackEvent("音频焦点：丢失，暂停播放");
+            pauseTrack();return;
+        }
+        if(change==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT){
+            boolean wasPlaying=playing();
+            focusPaused=true;if(audio!=null)audio.pause();saveMark();
+            playbackEvent("音频焦点：临时丢失，"+(wasPlaying&&!playing()?"音乐已暂停":"等待恢复后播放"));
+        }else if(change==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK){
+            playbackEvent("音频焦点：收到可降音通知");
+            ducked=true;applyFocusVolume(true);
+        }else if(change==AudioManager.AUDIOFOCUS_GAIN){
+            boolean wasPaused=focusPaused;
+            playbackEvent("音频焦点：恢复");
+            hasFocus=true;focusPaused=false;
+            if(ducked)applyFocusVolume(false);
+            ducked=false;
+            if(want&&ready){
+                audio.start();
+                if(wasPaused)playbackEvent("音频焦点："+(playing()?"音乐已恢复播放":"恢复播放后引擎尚未进入播放状态"));
+            }
+        }else playbackEvent("音频焦点：收到其他变化 "+change);
         state();
     }
     String playbackStatus(){if(!message.isEmpty())return message;if(current()==null)return "尚未选择歌曲";if(!want)return "已暂停";if(focusPaused)return "等待其他音频结束";if(!ready)return "正在读取音频…";return playing()?(ducked?"正在播放 · 暂时降低音量":"正在播放"):"正在缓冲…";}
-    void resumeTrack(){if(!restored)return;Track track=current();if(track==null)return;
-        if(!takeFocus()){want=false;message="其他应用正在使用音频，请稍后重试";state();return;}
+    void resumeTrack(){resumeTrack("播放或续播");}
+    private void resumeTrack(String trigger){if(!restored||storageRetryPending)return;Track track=current();if(track==null)return;
+        if(!want)cancelStorageRetry();
+        startTrack(track,trigger);
+    }
+    private void startTrack(Track track,String trigger){
+        if(!takeFocus()){want=false;cancelStorageRetry();message="其他应用正在使用音频，请稍后重试";state();return;}
         if(explicitNext.removeFirstOccurrence(index))persist(false);
-        playbackProblem="";Journal.event(this,(track.remote()?"服务器":"本地")+"播放请求，队列第 "+(index+1)+" 首，标题="+track.title().replaceAll("[\\r\\n]"," "));
+        playbackProblem="";Journal.event(this,(track.remote()?"服务器":"本地")+"播放请求，队列第 "+(index+1)+" 首，触发="+trigger+"，标题="+track.title().replaceAll("[\\r\\n]"," "));
         want=true;message="";startService(new Intent(this,Deck.class));
         if(ready){audio.setDucking(ducked);audio.start();state();return;}if(audio!=null||loading){state();return;}
-        prepare(track,null);
+        prepare(track);
+    }
+    private void cancelStorageRetry(){
+        clock.removeCallbacks(storageRetryTask);
+        storageRetryPending=false;storageFailureAt=-1;storageAttempts=0;waitForMountUntil=0;
+        pendingStorageSource=null;
+    }
+    private void retryStorage(boolean mounted){
+        Track track=current();
+        if(destroyed||track==null||track.remote())return;
+        boolean lateMount=mounted&&SystemClock.elapsedRealtime()<waitForMountUntil;
+        if(!storageRetryPending&&!lateMount)return;
+        clock.removeCallbacks(storageRetryTask);
+        storageRetryPending=false;waitForMountUntil=0;pendingStorageSource=null;
+        storageAttempts=lateMount?STORAGE_RETRY_MS.length+1:storageAttempts+1;
+        SourceAccess.clearRoute(Uri.parse(track.id()));
+        playbackEvent("本地来源重试，队列第 "+(index+1)+" 首，第 "+storageAttempts+" 次，触发="+(mounted?"存储挂载":"短延时"));
+        if(lateMount)startTrack(track,"存储挂载重试");
+        else prepare(track);
+    }
+    private void sourceUnavailable(SourceAccess.Unavailable error){
+        loading=false;copied=false;
+        playbackEvent("本地来源打开失败，队列第 "+(index+1)+" 首，"+error.details);
+        if(!want){
+            release();message="";state();return;
+        }
+        if(error.problem==SourceAccess.Problem.AUTHORIZATION){
+            failed("本地存储访问被拒绝，请检查音乐目录授权或重新授权原目录");return;
+        }
+        if(error.problem==SourceAccess.Problem.FILE_MISSING){
+            failed("音乐目录可读，但找不到这首歌，请检查文件是否仍在原位置");return;
+        }
+        long now=SystemClock.elapsedRealtime();
+        if(storageFailureAt<0)storageFailureAt=now;
+        if(storageAttempts>=STORAGE_RETRY_MS.length){
+            long mountDeadline=storageAttempts==STORAGE_RETRY_MS.length?storageFailureAt+STORAGE_MOUNT_WINDOW_MS:0;
+            failed(error.problem==SourceAccess.Problem.WAIT_FOR_VOLUME
+                    ?"音乐所在存储卷尚未就绪，挂载后可重试"
+                    :"本地文件暂不可读，请检查存储是否就绪或文件是否仍在原位置，再重试");
+            waitForMountUntil=mountDeadline;
+            if(mountDeadline>0)pendingStorageSource=error;
+            return;
+        }
+        storageRetryPending=true;pendingStorageSource=error;
+        message="正在等待存储就绪…";
+        long delay=Math.max(0,storageFailureAt+STORAGE_RETRY_MS[storageAttempts]-now);
+        playbackEvent("本地来源暂不可读，"+delay+" ms 后重试");
+        clock.postDelayed(storageRetryTask,delay);
+        state();
     }
     String gainKey(Track track){return track.id()+"|"+track.get("mtime")+"|"+track.get("size");}
-    void prepare(Track track,java.io.File localCopy){
+    void prepare(Track track){
         if(prefs().getBoolean("replayGain",false)&&!track.remote()&&!gainCache.containsKey(gainKey(track))){
-            loading=true;final int token=generation;prepareTimeout=()->{if(token==generation&&loading)failed(track,"标签读取超时");};clock.postDelayed(prepareTimeout,30000);state();
-            reader.execute(()->{JSONObject tags=new JSONObject();try{tags=ReplayGain.read(this,Uri.parse(track.id()));}catch(Exception ex){Journal.event(this,"ReplayGain 预读失败 · "+ex.getClass().getSimpleName());}
-                final JSONObject value=tags;clock.post(()->{if(token!=generation)return;if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);loading=false;if(gainCache.size()>256)gainCache.clear();gainCache.put(gainKey(track),value);prepare(track,localCopy);});});return;
+            loading=true;final int token=generation;prepareTimeout=()->{if(token==generation&&loading)failed("标签读取超时");};clock.postDelayed(prepareTimeout,30000);state();
+            reader.execute(()->{
+                if(token!=generation)return;
+                JSONObject tags=readGain(Uri.parse(track.id()),"预读");
+                clock.post(()->{
+                    if(token!=generation)return;
+                    if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);
+                    loading=false;
+                    if(tags!=null)cacheGain(gainKey(track),tags);
+                    openPlayer(track,null);
+                });
+            });
+            return;
         }
+        openPlayer(track,null);
+    }
+    private JSONObject readGain(Uri uri,String stage){
+        try{return ReplayGain.read(this,uri);}
+        catch(Exception ex){
+            String errors=ex instanceof SourceAccess.Unavailable?((SourceAccess.Unavailable)ex).errors:ex.getClass().getSimpleName();
+            Journal.event(this,"ReplayGain "+stage+"失败 · "+errors);
+            return null;
+        }
+    }
+    private void cacheGain(String key,JSONObject tags){
+        if(gainCache.size()>=256)gainCache.clear();
+        gainCache.put(key,tags);
+    }
+    private void openPlayer(Track track,java.io.File localCopy){
         try{SoftPlayer player=new SoftPlayer(this);audio=player;
             player.setAudioStreamType(AudioManager.STREAM_MUSIC);
             player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);
-            player.setOnPreparedListener(p->{if(audio!=p)return;if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);ready=true;if(localCopy!=null)Journal.event(this,"兼容路径播放成功：原路径读取或解码兼容问题已绕过");try{if(p.getDuration()>0 && p.getDuration()!=track.data.optInt("duration",0)){track.data.put("duration",p.getDuration());saveList();}}catch(Exception ignored){}refreshGain();p.setDucking(ducked);Journal.event(this,"音频已就绪，时长 "+p.getDuration()+" ms");if(mark>0)p.seekTo(mark);if(want&&!focusPaused)p.start();else p.pause();state();});
-            player.setOnCompletionListener(p->{if(p==audio)step(1,true);});
+            player.setOnPreparedListener(p->{
+                if(audio!=p)return;
+                if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);
+                ready=true;
+                if(storageAttempts>0)playbackEvent("本地来源重试成功，队列第 "+(index+1)+" 首，第 "+storageAttempts+" 次");
+                cancelStorageRetry();message="";
+                if(localCopy!=null)Journal.event(this,"兼容路径播放成功：原路径读取或解码兼容问题已绕过");
+                try{if(p.getDuration()>0&&p.getDuration()!=track.data.optInt("duration",0)){track.data.put("duration",p.getDuration());saveList();}}catch(Exception ignored){}
+                refreshGain();
+                if(ducked)applyFocusVolume(true);
+                Journal.event(this,"音频已就绪，时长 "+p.getDuration()+" ms");
+                if(mark>0)p.seekTo(mark);
+                if(want&&!focusPaused)p.start();else p.pause();
+                state();
+            });
+            player.setOnCompletionListener(this::completed);
             player.setOnErrorListener((p,w,x)->{if(p==audio){playbackProblem=p.failureReason();Journal.event(this,"播放失败分类="+playbackProblem+"，阶段=prepare/play，输入="+(localCopy==null?"原始来源":"已复制本地文件")+"，what="+w+" extra="+x);fallback(track);}return true;});
             if(track.remote())player.setDataSource(Server.load(this).stream(track));
             else if(localCopy!=null)player.setDataSource(localCopy.getAbsolutePath());
-            else {Exception last=null;boolean opened=false;
-                for(Uri source:SourceAccess.candidates(this,Uri.parse(track.id()))){try{player.setDataSource(this,source);opened=true;break;}catch(Exception ex){last=ex;Journal.event(this,"数据源候选失败 scheme="+source.getScheme()+" provider="+source.getAuthority()+"，异常="+ex.getClass().getSimpleName());}}
-                if(!opened)throw new java.io.IOException("文件读取失败",last);
-            }
-            prepareTimeout=()->{if(audio==player&&!ready)failed(track,"读取或播放准备超时");};clock.postDelayed(prepareTimeout,30000);
+            else player.setDataSource(this,Uri.parse(track.id()));
+            prepareTimeout=()->{if(audio==player&&!ready)failed("读取或播放准备超时");};clock.postDelayed(prepareTimeout,30000);
             player.prepareAsync();state();
-        }catch(LinkageError e){Journal.event(this,"软解库加载失败 · "+e.getClass().getSimpleName());failed(track,"软解库与设备架构不兼容");}catch(Exception e){playbackProblem=PlaybackFailure.exception(e,"打开数据源");Journal.event(this,"播放失败分类="+playbackProblem+"，阶段=打开数据源，异常="+e.getClass().getSimpleName());fallback(track);}
+        }catch(LinkageError e){Journal.event(this,"软解库加载失败 · "+e.getClass().getSimpleName());failed("软解库与设备架构不兼容");}catch(Exception e){playbackProblem=PlaybackFailure.exception(e,"打开数据源");Journal.event(this,"播放失败分类="+playbackProblem+"，阶段=打开数据源，异常="+e.getClass().getSimpleName());fallback(track);}
     }
     void fallback(Track track){
-        if(track.remote()||copied){failed(track,playbackProblem.isEmpty()?"播放失败，原因尚未确定，请查看日志":playbackProblem);return;}
+        if(track.remote()||copied){failed(playbackProblem.isEmpty()?"播放失败，原因尚未确定，请查看日志":playbackProblem);return;}
         if(ready)try{saveMark();}catch(Exception ignored){}
-        release();copied=true;loading=true;final int token=generation;
+        releaseAudio();copied=true;loading=true;final int token=generation;
         message="正在兼容读取文件…";state();
         reader.execute(()->{
+            if(token!=generation)return;
             String stage="兼容文件复制";
             try{
                 java.io.File original=SourceAccess.cache(this,Uri.parse(track.id()),()->token!=generation);
-                Journal.event(this,"文件读取验证成功：已复制 "+original.length()+" 字节，开始检查解码兼容性");
-                final java.io.File file=original;
-                clock.post(()->{if(token!=generation){file.delete();return;}loading=false;cached=file;message="";Journal.event(this,"使用兼容文件读取");prepare(track,file);});
-            }catch(Exception ex){final String failedStage=stage;final String reason=PlaybackFailure.exception(ex,failedStage);clock.post(()->{if(token==generation){Journal.event(this,"播放失败分类="+reason+"，阶段="+failedStage+"，异常="+ex.getClass().getSimpleName());failed(track,reason);}});}
+                clock.post(()->{
+                    if(token!=generation){original.delete();return;}
+                    loading=false;cached=original;message="";
+                    Journal.event(this,"兼容文件复制成功：已复制 "+original.length()+" 字节，开始解码");
+                    openPlayer(track,original);
+                });
+            }catch(SourceAccess.Unavailable ex){
+                clock.post(()->{if(token==generation)sourceUnavailable(ex);});
+            }catch(Exception ex){
+                String reason=PlaybackFailure.exception(ex,stage);
+                clock.post(()->{
+                    if(token!=generation)return;
+                    Journal.event(this,"播放失败分类="+reason+"，阶段="+stage+"，异常="+ex.getClass().getSimpleName());
+                    failed(reason);
+                });
+            }
         });
     }
-    void failed(Track t){failed(t,"文件暂不可读，请检查存储授权或等待U盘挂载");}
-    void failed(Track t,String reason){if(ready)try{saveMark();}catch(Exception ignored){}release();want=false;abandonFocus();
-        if(!t.remote())waitForMountUntil=SystemClock.elapsedRealtime()+90000;
+    private void pauseForStorageInterruption(String statusMessage,String logPrefix){
+        if(ready){
+            int pos=position();
+            if(pos>0||mark==0)mark=pos;
+            persist(false);
+        }
+        release();want=false;abandonFocus();stopForeground(true);notificationShown=false;
+        message=statusMessage;
+        Track track=current();
+        playbackEvent(logPrefix+mark+" ms"+(track==null?"":"，标题="+track.title()));
+        state();
+    }
+    private void completed(SoftPlayer p){
+        if(p!=audio)return;
+        Track track=current();
+        int pos=p.getCurrentPosition(),dur=duration();
+        if(track!=null&&!track.remote()&&dur>PREMATURE_END_TOLERANCE_MS&&pos>=0&&(dur-pos)>PREMATURE_END_TOLERANCE_MS){
+            final int savedPos=pos>0?pos:mark,token=generation;
+            final Uri uri=Uri.parse(track.id());
+            mark=savedPos;persist(false);
+            reader.execute(()->{
+                boolean readable=SourceAccess.isReadable(Deck.this,uri);
+                clock.post(()->{
+                    if(destroyed||token!=generation||audio!=p)return;
+                    if(!readable){
+                        mark=savedPos;persist(false);
+                        release();want=false;abandonFocus();stopForeground(true);notificationShown=false;
+                        message="存储读取中断，已保留当前进度";
+                        playbackEvent("本地播放提前中断（"+savedPos+"/"+dur+" ms），来源不可读，已保留进度未切歌，标题="+track.title());
+                        state();
+                        return;
+                    }
+                    if(!want)return;
+                    playbackEvent("本地音频提前结束（"+savedPos+"/"+dur+" ms），来源仍可读，继续下一首");
+                    step(1,true);
+                });
+            });
+            return;
+        }
+        step(1,true);
+    }
+    private void failed(String reason){if(ready)try{saveMark();}catch(Exception ignored){}release();want=false;abandonFocus();
         Journal.event(this,"播放最终失败："+reason);message=reason;stopForeground(true);notificationShown=false;state();}
-    void release(){if(prepareTimeout!=null){clock.removeCallbacks(prepareTimeout);prepareTimeout=null;}appliedGainDb=0;releaseGain();generation++;waitForMountUntil=0;loading=false;copied=false;ready=false;if(audio!=null){audio.release();audio=null;}if(cached!=null){cached.delete();cached=null;}}
+    void release(){cancelStorageRetry();releaseAudio();}
+    private void releaseAudio(){if(prepareTimeout!=null){clock.removeCallbacks(prepareTimeout);prepareTimeout=null;}appliedGainDb=0;releaseGain();generation++;loading=false;copied=false;ready=false;if(audio!=null){audio.release();audio=null;}if(cached!=null){cached.delete();cached=null;}}
     void releaseGain(){}
     void refreshGain(){
         if(audio==null||!ready)return;
@@ -188,8 +398,18 @@ public final class Deck extends Service {
         String key=gainKey(track);
         if(gainCache.containsKey(key)){applyGain(player,gainCache.get(key));return;}
         applyGain(player,null);
-        reader.execute(()->{JSONObject tags=new JSONObject();try{tags=ReplayGain.read(this,Uri.parse(track.id()));}catch(Exception ex){Journal.event(this,"ReplayGain 标签读取失败 · "+ex.getClass().getSimpleName());}
-            final JSONObject value=tags;clock.post(()->{if(audio!=player)return;if(gainCache.size()>256)gainCache.clear();gainCache.put(key,value);if(prefs().getBoolean("replayGain",false))applyGain(player,value);});});
+        Uri source=cached!=null?Uri.fromFile(cached):Uri.parse(track.id());
+        int token=generation;
+        reader.execute(()->{
+            if(token!=generation)return;
+            JSONObject tags=readGain(source,"补读");
+            if(tags==null)return;
+            clock.post(()->{
+                if(audio!=player)return;
+                cacheGain(key,tags);
+                if(prefs().getBoolean("replayGain",false))applyGain(player,tags);
+            });
+        });
     }
     void applyGain(SoftPlayer player,JSONObject tags){
         if(player!=audio||!ready)return;releaseGain();double gain=ReplayGain.db(tags);appliedGainDb=gain;
@@ -243,9 +463,41 @@ public final class Deck extends Service {
         publishMedia(t);
         if(change!=null)change.run();
     }
+    void setHomeVisible(boolean visible){
+        homeVisible=visible;
+        if(capsule!=null||prefs().getBoolean(PlaybackCapsule.ENABLED,false))refreshCapsule();
+    }
+    void refreshCapsule(){
+        if(!destroyed)publishMedia(current());
+    }
+    @Override public void onConfigurationChanged(android.content.res.Configuration config){
+        super.onConfigurationChanged(config);
+        if(capsule!=null){
+            closeCapsule();
+            refreshCapsule();
+        }
+    }
+    private void closeCapsule(){
+        if(capsule!=null){capsule.close();capsule=null;}
+    }
+    private boolean showCapsule(Bitmap cover){
+        if(!prefs().getBoolean(PlaybackCapsule.ENABLED,false)){
+            closeCapsule();
+            return false;
+        }
+        if(homeVisible||!(want||ready||notificationShown)){
+            if(capsule!=null)capsule.hide();
+            return false;
+        }
+        if(capsule==null)capsule=new PlaybackCapsule(this);
+        return capsule.show(cover,want);
+    }
     private void publishMedia(Track t){
         NotificationManager nm=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);
         if(t==null){
+            closeCapsule();
+            if(capsuleKeepsForeground)stopForeground(true);
+            capsuleKeepsForeground=false;
             session.setMetadata(null);
             publishedTrack=null;publishedMetadata=null;publishedArtwork=null;
             notificationShown=false;nm.cancel(7);
@@ -253,6 +505,10 @@ public final class Deck extends Service {
         }
         if(defaultArtwork==null)defaultArtwork=CoverArt.placeholder(this);
         Bitmap cover=artwork!=null?artwork:defaultArtwork;
+        boolean keepForeground=showCapsule(cover);
+        boolean foregroundChanged=capsuleKeepsForeground!=keepForeground;
+        if(capsuleKeepsForeground&&!keepForeground&&!want)stopForeground(false);
+        capsuleKeepsForeground=keepForeground;
         int length=duration();
         String title=t.title(),artist=t.get("artist"),album=t.get("album");
         boolean changed=publishedTrack!=t || publishedArtwork!=cover
@@ -268,8 +524,8 @@ public final class Deck extends Service {
             session.setMetadata(publishedMetadata);
             publishedTrack=t;publishedArtwork=cover;
         }
-        if(!want && !ready && !notificationShown)return;
-        if(!changed && notificationShown && notificationPlaying==want)return;
+        if(!want && !ready && !notificationShown && !keepForeground)return;
+        if(!changed && notificationShown && notificationPlaying==want && !foregroundChanged)return;
         Notification.Builder b;
         if(Build.VERSION.SDK_INT>=26){nm.createNotificationChannel(new NotificationChannel("music","音乐播放",NotificationManager.IMPORTANCE_LOW));b=new Notification.Builder(this,"music");}else b=new Notification.Builder(this);
         Notification n=b.setSmallIcon(android.R.drawable.ic_media_play).setLargeIcon(cover).setOnlyAlertOnce(true)
@@ -278,9 +534,9 @@ public final class Deck extends Service {
               .addAction(want?android.R.drawable.ic_media_pause:android.R.drawable.ic_media_play,want?"暂停":"播放",command("toggle",1))
               .addAction(android.R.drawable.ic_media_next,"下一首",command("next",2))
               .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0,1)).build();
-        if(want)startForeground(7,n);else nm.notify(7,n);
+        if(want||keepForeground)startForeground(7,n);else nm.notify(7,n);
         notificationShown=true;notificationPlaying=want;
     }
-    public void onDestroy(){destroyed=true;artworkReader.shutdownNow();unregisterReceiver(storage);unregisterReceiver(noisy);clock.removeCallbacksAndMessages(null);saveMark();release();abandonFocus();reader.shutdownNow();session.release();stopForeground(true);super.onDestroy();}
+    public void onDestroy(){destroyed=true;closeCapsule();artworkReader.shutdownNow();unregisterReceiver(storage);unregisterReceiver(shutdown);unregisterReceiver(noisy);clock.removeCallbacksAndMessages(null);saveMark();release();abandonFocus();reader.shutdownNow();session.release();stopForeground(true);super.onDestroy();}
 }
 

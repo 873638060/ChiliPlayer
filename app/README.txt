@@ -1,8 +1,12 @@
-轻椒音乐 / ChiliPlayer 0.5.3
+轻椒音乐 / ChiliPlayer 0.7.2
 当前唯一活动源码目录：app/。统一ARM32＋ARM64，无独立系统/软解版本线。
 
-安装包位于项目根目录 dist/ChiliPlayer-0.5.3.apk，1,271,506 字节，Android 6.0/API 23 起。
-0.5.3 / 27 与原版同包名 car.salt.player、同证书，v1/v2/v3 和 ZIP 对齐已核验。该版尚未实测覆盖安装。
+安装包见 https://github.com/873638060/ChiliPlayer/releases/tag/v0.7.2，1,251,026 字节，Android 6.0/API 23 起。
+SHA256 6ea764b250f2fdd9a308da035e876705674c37e46ac4b6722e17007f91d28ccb。
+车机熄火或 U 盘卸载时暂停并保留当前进度，拦截本地流提前中断误切下一首；同存储卷优先复用已验证可用的读取通道。
+悬浮播放胶囊默认关闭，可在“设置与日志 → 播放”开启并通过系统授权。切到其他应用后，胶囊提供可拖动的圆形封面、播放／暂停和下一首。
+Robolectric 离线回归 91 项通过，含 12 项新增卸载/关机/提前中断与卷级路由用例及既有 79 项回归。设备测试 APK 已编译。
+0.7.2 / 32 与原版同包名 car.salt.player、同证书，v1/v2/v3 和 ZIP 对齐已核验。ADB 服务启动失败，车机覆盖安装及熄火/U 盘卸载保进度待真机验证。
 旧car.salt.soft实验包是另一应用，其数据不会自动迁入；历史源码与交付物已移到 ../_archive/2026-11-27/，详见该目录的清理清单。
 发布详情与最新验证状态见 ../更新日志.md 和 ../README.md；编译前必须重读这些文件及 version.json，并检查 dist 最新正式 APK 实际版本，不能依据旧聊天版本编译。版本规则见 VERSIONING.txt。
 
@@ -32,6 +36,7 @@
 0.5.0 验证记录：../build/review-0.5.0/。0.4.0 历史验证：tests/verification-0.4.0/。
 0.5.3 修复系统媒体通知和媒体会话缺少封面。Android 6 / 9 / 13 的离线封面测试 14 项通过，原有界面回归 15 项通过。测试记录见 ../build/review-0.5.3/artwork-tests.log 和 ../build/review-0.5.3/offline-ui.log。ADB 服务启动失败，设备安装、实际音频播放和车机通知面板显示仍待真机确认。
 当前 0.5.3 APK SHA256：a3e17d30b21cd43c172c40fa659bd395de6427b6796840ea8c9e42bb4b3bb057
+GitHub v0.5.3 已发布，提交 fdb55c6。APK 和源码 ZIP 的公开附件校验结果见 ../build/github-release-0.5.3/published.json。
 
 0.4.1 新增目录扫描回归：car.salt.unifiedprobe/car.salt.player.FolderProbe，仅创建独立测试目录，不重写账号和曲库。已在 Android 6 ARM32 模拟器通过。
 

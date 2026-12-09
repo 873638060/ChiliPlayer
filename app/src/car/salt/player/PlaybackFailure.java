@@ -12,6 +12,14 @@ final class PlaybackFailure {
     }
     static String exception(Throwable error,String stage){
         for(Throwable e=error;e!=null;e=e.getCause()){
+            if(e instanceof SourceAccess.Unavailable){
+                switch(((SourceAccess.Unavailable)e).problem){
+                    case WAIT_FOR_VOLUME:return "音乐所在存储卷尚未就绪";
+                    case AUTHORIZATION:return "文件权限不足或授权失效";
+                    case FILE_MISSING:return "音乐目录可读，但找不到这首歌";
+                    default:return "本地文件暂不可读，原因待核对";
+                }
+            }
             if(e instanceof SecurityException)return "文件权限不足或授权失效";
             if(e instanceof java.io.FileNotFoundException)return "文件无法打开：路径、挂载或访问权限异常";
             if(e instanceof java.net.UnknownHostException)return "服务器域名无法解析";
