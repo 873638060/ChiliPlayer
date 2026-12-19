@@ -31,6 +31,28 @@ final class ReplayGain {
     static int integer(byte[] b,int p,boolean sync){int n=0;for(int i=0;i<4;i++)n=(n<<(sync?7:8))|(b[p+i]&(sync?127:255));return n;}
     static int little(byte[] b,int p){return (b[p]&255)|((b[p+1]&255)<<8)|((b[p+2]&255)<<16)|((b[p+3]&255)<<24);}
     static void skip(DataInputStream in,int n)throws IOException{while(n>0){int used=in.skipBytes(n);if(used==0){in.readByte();used=1;}n-=used;}}
+    private static void skipBytes(InputStream in,long n)throws IOException{
+        while(n>0){
+            long used=in.skip(n);
+            if(used<=0){
+                if(in.read()<0)throw new EOFException();
+                used=1;
+            }
+            n-=used;
+        }
+    }
+    private static void readFully(InputStream in,byte[] buf,int off,int len)throws IOException{
+        while(len>0){
+            int n=in.read(buf,off,len);
+            if(n<0)throw new EOFException();
+            off+=n;len-=n;
+        }
+    }
+    private static int readByte(InputStream in)throws IOException{
+        int b=in.read();
+        if(b<0)throw new EOFException();
+        return b;
+    }
     static JSONObject read(android.content.Context context,android.net.Uri uri)throws Exception{
         try(InputStream input=SourceAccess.open(context,uri)){
             JSONObject result=read(input);if(result.length()>0)return result;
@@ -75,31 +97,83 @@ final class ReplayGain {
     }
     static JSONObject read(InputStream source)throws Exception{return read(source,false);}
     static JSONObject read(InputStream source,boolean titles)throws Exception{
-        JSONObject tags=new JSONObject();BufferedInputStream buffered=new BufferedInputStream(source);buffered.mark(10);DataInputStream in=new DataInputStream(buffered);
-        byte[] head=new byte[10];in.readFully(head);buffered.reset();
-        if(head[0]=='O'&&head[1]=='g'&&head[2]=='g'&&head[3]=='S'){ogg(in,tags);return tags;}
-        if(head[0]=='I'&&head[1]=='D'&&head[2]=='3'){
-            int version=head[3]&255,size=integer(head,6,true);if((version!=3&&version!=4)||size<0||size>4*1024*1024||(head[5]&128)!=0)return tags;
-            skip(in,10);byte[] data=new byte[size];in.readFully(data);int p=0;
-            if((head[5]&64)!=0){if(size<4)return tags;p=integer(data,0,version==4)+(version==3?4:0);}
-            while(p>=0&&p+10<=size){String id=new String(data,p,4,"ISO-8859-1");int len=integer(data,p+4,version==4);int flags=data[p+9]&255;p+=10;if(len<=0||len>size-p)break;
-                if(titles && id.equals("TIT2") && flags==0){
-                    int encoding=data[p]&255;
-                    if(encoding<=3){
-                        String[] names={"ISO-8859-1","UTF-16","UTF-16BE","UTF-8"};
-                        String title=new String(data,p+1,len-1,names[encoding]).replace("\u0000","").trim();
-                        if(!title.isEmpty())tags.put("title",title);
+        JSONObject tags=new JSONObject();
+        InputStream stream=source instanceof FileInputStream?source:new BufferedInputStream(source,8192);
+        byte[] magic=new byte[4];
+        readFully(stream,magic,0,4);
+        if(magic[0]=='O'&&magic[1]=='g'&&magic[2]=='g'&&magic[3]=='S'){
+            ByteArrayInputStream prefix=new ByteArrayInputStream(magic);
+            ogg(new DataInputStream(new SequenceInputStream(prefix,stream)),tags);
+            return tags;
+        }
+        if(magic[0]=='I'&&magic[1]=='D'&&magic[2]=='3'){
+            byte[] head=new byte[10];
+            System.arraycopy(magic,0,head,0,4);
+            readFully(stream,head,4,6);
+            int version=head[3]&255,size=integer(head,6,true);
+            if((version!=3&&version!=4)||size<0||size>16*1024*1024||(head[5]&128)!=0)return tags;
+            int consumed=0;
+            if((head[5]&64)!=0){
+                if(size<4)return tags;
+                byte[] ext=new byte[4];readFully(stream,ext,0,4);consumed+=4;
+                int extSize=integer(ext,0,version==4);
+                int toSkip=version==3?extSize:Math.max(0,extSize-4);
+                if(toSkip<0||consumed+toSkip>size)return tags;
+                skipBytes(stream,toSkip);consumed+=toSkip;
+            }
+            byte[] frameHeader=new byte[10];
+            while(consumed+10<=size){
+                readFully(stream,frameHeader,0,10);consumed+=10;
+                if(frameHeader[0]==0)break;
+                String id=new String(frameHeader,0,4,"ISO-8859-1");
+                int len=integer(frameHeader,4,version==4);
+                int flags=frameHeader[9]&255;
+                if(len<=0||len>size-consumed)break;
+                boolean wantTitle=titles&&id.equals("TIT2")&&flags==0&&len<=65536;
+                boolean wantTxxx=id.equals("TXXX")&&flags==0&&len<=65536;
+                if(wantTitle||wantTxxx){
+                    byte[] payload=new byte[len];readFully(stream,payload,0,len);consumed+=len;
+                    if(wantTitle){
+                        int encoding=payload[0]&255;
+                        if(encoding<=3){
+                            String[] names={"ISO-8859-1","UTF-16","UTF-16BE","UTF-8"};
+                            String title=new String(payload,1,len-1,names[encoding]).replace("\u0000","").trim();
+                            if(!title.isEmpty())tags.put("title",title);
+                        }
+                    }else{
+                        int enc=payload[0]&255;
+                        String charset=enc==1?"UTF-16":enc==2?"UTF-16BE":enc==3?"UTF-8":"ISO-8859-1";
+                        String text=new String(payload,1,len-1,Charset.forName(charset));
+                        int zero=text.indexOf('\0');
+                        if(zero>=0)tag(tags,text.substring(0,zero),text.substring(zero+1).replace("\0","").replace("\uFEFF",""));
+                    }
+                }else{
+                    skipBytes(stream,len);consumed+=len;
+                }
+            }
+        }else if(magic[0]=='f'&&magic[1]=='L'&&magic[2]=='a'&&magic[3]=='C'){
+            int total=0;boolean last=false;
+            while(!last&&total<32*1024*1024){
+                int type=readByte(stream);last=(type&128)!=0;
+                int size=(readByte(stream)<<16)|(readByte(stream)<<8)|readByte(stream);
+                total+=size;
+                if((type&127)!=4||size>1024*1024){skipBytes(stream,size);continue;}
+                byte[] b=new byte[size];readFully(stream,b,0,size);
+                if(size>=8){
+                    int vendor=little(b,0);
+                    if(vendor>=0&&vendor<=size-8){
+                        int p=4+vendor,count=little(b,p);p+=4;
+                        for(int i=0;i<count&&p+4<=size;i++){
+                            int len=little(b,p);p+=4;
+                            if(len<0||len>size-p)break;
+                            String text=new String(b,p,len,"UTF-8");p+=len;
+                            int split=text.indexOf('=');
+                            if(split>0)tag(tags,text.substring(0,split),text.substring(split+1));
+                            if(titles&&text.regionMatches(true,0,"TITLE=",0,6)&&!text.substring(6).trim().isEmpty())tags.put("title",text.substring(6).trim());
+                        }
                     }
                 }
-                if(id.equals("TXXX")&&flags==0){int enc=data[p]&255;String charset=enc==1?"UTF-16":enc==2?"UTF-16BE":enc==3?"UTF-8":"ISO-8859-1";String text=new String(data,p+1,len-1,Charset.forName(charset));int zero=text.indexOf('\0');if(zero>=0)tag(tags,text.substring(0,zero),text.substring(zero+1).replace("\0", "").replace("\uFEFF",""));}
-                p+=len;
-            }
-        }else if(head[0]=='f'&&head[1]=='L'&&head[2]=='a'&&head[3]=='C'){
-            skip(in,4);int total=0;boolean last=false;
-            while(!last&&total<32*1024*1024){int type=in.readUnsignedByte();last=(type&128)!=0;int size=(in.readUnsignedByte()<<16)|(in.readUnsignedByte()<<8)|in.readUnsignedByte();total+=size;
-                if((type&127)!=4||size>1024*1024){skip(in,size);continue;}
-                byte[] b=new byte[size];in.readFully(b);if(size<8)continue;int vendor=little(b,0);if(vendor<0||vendor>size-8)continue;int p=4+vendor,count=little(b,p);p+=4;
-                for(int i=0;i<count&&p+4<=size;i++){int len=little(b,p);p+=4;if(len<0||len>size-p)break;String text=new String(b,p,len,"UTF-8");p+=len;int split=text.indexOf('=');if(split>0)tag(tags,text.substring(0,split),text.substring(split+1));if(titles&&text.regionMatches(true,0,"TITLE=",0,6)&&!text.substring(6).trim().isEmpty())tags.put("title",text.substring(6).trim());}
+                break;
             }
         }
         return tags;

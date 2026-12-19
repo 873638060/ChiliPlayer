@@ -230,17 +230,22 @@ public class SystemMergeProbe extends Instrumentation {
         for(int i=0;i<3;i++){final int pos=i;runOnMainSync(()->h.deck.replace(files,pos));waitMain(()->h.deck.playing()&&h.deck.position()>100,"decode "+files.get(i).title());}
         check(files.get(0).data.optInt("duration")>0,"prepared duration saved to track");
         runOnMainSync(()->{h.deck.select(0);h.go("歌词");});waitMain(()->!h.lines.isEmpty(),"timed local lyrics");
-        waitMain(()->h.art!=null&&h.lyricScroll!=null&&h.activeLyric!=null,"lyrics in right scrolling pane");
+        waitMain(()->h.art!=null&&h.lyricScroll!=null&&h.lyricScroll.getHeight()>0&&h.activeLyric!=null,"synced lyrics in scrolling pane");
         runOnMainSync(()->{
             android.widget.ImageView before=h.art;android.widget.TextView lyrics=h.lyricsText;
-            android.view.ViewGroup left=(android.view.ViewGroup)((android.view.ViewGroup)h.root.getChildAt(1)).getChildAt(0);
-            android.view.ViewGroup scroll=(android.view.ViewGroup)left.getChildAt(1);
-            android.view.ViewGroup info=(android.view.ViewGroup)scroll.getChildAt(0);
-            android.view.ViewGroup controls=(android.view.ViewGroup)info.getChildAt(info.getChildCount()-1);
+            android.view.ViewGroup controls=(android.view.ViewGroup)h.playIcon.getParent();
             controls.getChildAt(0).performClick();check(h.art==before&&h.lyricsText==lyrics,"mode switch preserves artwork and lyrics views");
-            check(((android.view.ViewGroup)left.getChildAt(0)).getChildCount()==2,"cover and song metadata share horizontal row");
-            int upper=left.getChildAt(0).getTop(),lower=left.getHeight()-left.getChildAt(left.getChildCount()-1).getBottom();
-            check(Math.abs(upper-lower)<=2,"left content vertically centered with balanced outer spacing");
+            android.widget.LinearLayout row=(android.widget.LinearLayout)h.art.getParent().getParent();
+            check(row.getChildCount()==2&&row.getOrientation()==android.widget.LinearLayout.HORIZONTAL,"cover and song metadata share horizontal row");
+            if(h.portrait()){
+                int[] lyricPos=new int[2],seekPos=new int[2],heading=new int[2];
+                row.getLocationInWindow(heading);h.lyricScroll.getLocationInWindow(lyricPos);h.seek.getLocationInWindow(seekPos);
+                check(heading[1]+row.getHeight()<=lyricPos[1]&&lyricPos[1]+h.lyricScroll.getHeight()<=seekPos[1],"portrait lyrics fit between metadata and controls");
+            }else{
+                android.view.ViewGroup left=(android.view.ViewGroup)row.getParent();
+                int upper=row.getTop(),lower=left.getHeight()-left.getChildAt(left.getChildCount()-1).getBottom();
+                check(Math.abs(upper-lower)<=2,"left content vertically centered with balanced outer spacing");
+            }
         });
         Uri first=Uri.parse("content://car.salt.unifiedprobe.pipe/tree/first"),second=Uri.parse("content://car.salt.unifiedprobe.pipe/tree/second");
         runOnMainSync(()->{h.go("扫描音乐");h.scan(first);});waitMain(()->!h.scanning&&h.folders().contains(first.toString()),"add first folder");
@@ -320,9 +325,14 @@ public class SystemMergeProbe extends Instrumentation {
         runOnMainSync(()->{android.view.View index=described(h.root,"歌曲首字母索引");android.widget.TextView bubble=(android.widget.TextView)described(h.root,"当前索引提示");
             indexTouch(index,android.view.MotionEvent.ACTION_DOWN,0.001f);check(bubble.getVisibility()==android.view.View.VISIBLE&&bubble.getText().toString().equals("0"),"numeric index bubble visible");
             indexTouch(index,android.view.MotionEvent.ACTION_MOVE,3.5f/28f);check(bubble.getText().toString().equals("C"),"index bubble follows drag to C");
-            indexTouch(index,android.view.MotionEvent.ACTION_UP,3.5f/28f);check(bubble.getVisibility()==android.view.View.GONE,"index bubble hidden on release");
-            indexTouch(index,android.view.MotionEvent.ACTION_DOWN,.99f);indexTouch(index,android.view.MotionEvent.ACTION_CANCEL,.99f);check(bubble.getVisibility()==android.view.View.GONE,"index bubble hidden on cancel");
+            indexTouch(index,android.view.MotionEvent.ACTION_UP,3.5f/28f);
         });
+        waitMain(()->described(h.root,"当前索引提示").getVisibility()==android.view.View.GONE,"index bubble hidden on release");
+        runOnMainSync(()->{
+            android.view.View index=described(h.root,"歌曲首字母索引");
+            indexTouch(index,android.view.MotionEvent.ACTION_DOWN,.99f);indexTouch(index,android.view.MotionEvent.ACTION_CANCEL,.99f);
+        });
+        waitMain(()->described(h.root,"当前索引提示").getVisibility()==android.view.View.GONE,"index bubble hidden on cancel");
         runOnMainSync(()->listView(h.content).setSelectionFromTop(30,-8));
         waitMain(()->listView(h.content).getFirstVisiblePosition()>=29,"list scrolled");
         runOnMainSync(()->{h.go("播放");h.onBackPressed();});

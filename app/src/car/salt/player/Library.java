@@ -20,9 +20,10 @@ final class Library {
         }
     }
     static JSONArray load(Context c,String name)throws IOException {
-        byte[] bytes=Store.read(c,name);
-        try{return bytes==null?new JSONArray():new JSONArray(new String(bytes,"UTF-8"));}
-        catch(Exception e){throw new IOException(name+" 数据格式错误",e);}
+        Object value=Store.readJson(c,name);
+        if(value==null)return new JSONArray();
+        if(value instanceof JSONArray)return (JSONArray)value;
+        throw new IOException(name+" 数据格式错误");
     }
     static JSONArray read(Context c,String name){try{return load(c,name);}catch(IOException e){Journal.event(c,e.getMessage());return new JSONArray();}}
     static void save(Context c,String name,JSONArray contents)throws IOException {Store.save(c,name,contents.toString().getBytes("UTF-8"));}

@@ -9,8 +9,8 @@ final class CatalogStore {
     static Snapshot load(Context c){
         Snapshot result=new Snapshot();String owner=owner(c);
         try{
-            byte[] bytes=Store.read(c,"server-catalog-v2");
-            if(bytes!=null){JSONObject data=new JSONObject(new String(bytes,"UTF-8"));
+            Object raw=Store.readJson(c,"server-catalog-v2");
+            if(raw instanceof JSONObject){JSONObject data=(JSONObject)raw;
                 if(owner.equals(data.getString("owner"))){result.songs.addAll(Track.unpack(data.getJSONArray("songs")));result.complete=data.optBoolean("complete");result.found=true;}
             }
             if(!result.found&&owner.equals(c.getSharedPreferences("account",0).getString("catalogOwner",""))){

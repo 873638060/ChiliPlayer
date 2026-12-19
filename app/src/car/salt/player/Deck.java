@@ -24,7 +24,20 @@ public final class Deck extends Service {
     private final AudioManager.OnAudioFocusChangeListener focusListener=change->this.clock.post(()->focusChanged(change));
     private final BroadcastReceiver noisy=new BroadcastReceiver(){public void onReceive(Context c,Intent i){if(AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(i.getAction()))pauseTrack();}};
 
-    private final Map<String,JSONObject> gainCache=new HashMap<>();
+    private final android.util.LruCache<String,JSONObject> gainCache=new android.util.LruCache<>(2048);
+    private static final int DISK_GAIN_LIMIT=4096;
+    private LinkedHashMap<String,JSONObject> diskGainCache;
+    private boolean gainPending;
+    private SoftPlayer preparedPlayer;
+    private Track preparedTrack;
+    private java.io.File preparedCopy;
+    private static volatile boolean crashLoggerInstalled;
+    private long requestAt,gainMs,duckAt=-1;
+    private String gainSource="关闭";
+    private static final String PROCESS=android.os.Process.myPid()+"-"+SystemClock.elapsedRealtime();
+    private final String serviceId=PROCESS+"/"+SystemClock.elapsedRealtime();
+    private boolean closed;
+    private final Set<java.io.File> shutdownVolumes=new HashSet<>();
     double appliedGainDb;
     private final java.util.concurrent.ExecutorService reader=java.util.concurrent.Executors.newSingleThreadExecutor();
     private volatile int generation;
@@ -44,13 +57,19 @@ public final class Deck extends Service {
     private final BroadcastReceiver shutdown=new BroadcastReceiver(){public void onReceive(Context c,Intent i){
         if(!Intent.ACTION_SHUTDOWN.equals(i.getAction()))return;
         if(want||ready||loading)pauseForStorageInterruption("","系统关机，已暂停并保留进度 ");
+        closeSession("系统关机");
     }};
     private final BroadcastReceiver storage=new BroadcastReceiver(){public void onReceive(Context c,Intent i){
         SourceAccess.clearRoutes();
         StorageRoutes.Mount mount=StorageRoutes.observe(i);
         if(mount==null)return;
         boolean matches=pendingStorageSource!=null&&pendingStorageSource.matches(mount);
-        playbackEvent("存储事件："+mount.state+"，"+mount.label()+"，恢复请求="+(pendingStorageSource==null?"无":matches?"匹配":"其他卷"));
+        if(closed&&pendingStorageSource==null&&StorageRoutes.unavailable(mount.state)){
+            if(shutdownVolumes.add(mount.root))playbackEvent("关机后存储事件合并，"+mount.label()+"，首次="+mount.state);
+        }else{
+            shutdownVolumes.remove(mount.root);
+            playbackEvent("存储事件："+mount.state+"，"+mount.label()+"，恢复请求="+(pendingStorageSource==null?"无":matches?"匹配":"其他卷"));
+        }
         if(matches&&StorageRoutes.mounted(mount.state)){retryStorage(true);return;}
         Track track=current();
         if(StorageRoutes.unavailable(mount.state)&&!storageRetryPending&&(want||ready||loading)
@@ -75,11 +94,70 @@ public final class Deck extends Service {
     private final Runnable retryArtwork=()->{if(!destroyed && want)updateArtwork(current());};
     Runnable change;
     private final Random random=new Random();
-    private final Runnable checkpoint=new Runnable(){public void run(){if(ready&&playing())saveMark();clock.postDelayed(this,3000);}};
+    private boolean checkpointScheduled;
+    private final Runnable checkpoint=()->{
+        checkpointScheduled=false;
+        if(advanceClock()&&playing())saveMark();
+        scheduleCheckpoint();
+    };
+    private void scheduleCheckpoint(){
+        boolean needed=!destroyed&&advanceClock();
+        if(needed==checkpointScheduled)return;
+        if(needed)clock.postDelayed(checkpoint,3000);
+        else clock.removeCallbacks(checkpoint);
+        checkpointScheduled=needed;
+    }
     final class Link extends Binder {Deck service(){return Deck.this;}}
     public IBinder onBind(Intent i){return new Link();}
     SharedPreferences prefs(){return getSharedPreferences("deck",0);}
+    private static void installCrashLogger(Context c){
+        if(crashLoggerInstalled)return;
+        crashLoggerInstalled=true;
+        final Context app=c.getApplicationContext();
+        final Thread.UncaughtExceptionHandler previous=Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread,error)->{
+            try{
+                String where="未知";
+                StackTraceElement[] stack=error==null?null:error.getStackTrace();
+                if(stack!=null&&stack.length>0){
+                    StackTraceElement top=stack[0];
+                    where=top.getClassName()+"."+top.getMethodName()+":"+top.getLineNumber();
+                }
+                Journal.eventSync(app,"进程未捕获异常，线程="+(thread==null?"未知":thread.getName())
+                        +"，异常="+(error==null?"未知":error.getClass().getSimpleName())
+                        +"，位置="+where+" · 开机="+SystemClock.elapsedRealtime()+" ms");
+            }catch(Throwable ignored){}
+            if(previous!=null)previous.uncaughtException(thread,error);
+        });
+    }
+    private void openSession(){
+        String previous=prefs().getString("serviceId","");
+        boolean pending=prefs().getBoolean("serviceDucked",false);
+        prefs().edit().putString("serviceId",serviceId).remove("serviceDucked").commit();
+        playbackEvent("播放服务创建，版本="+Journal.version(this)+"，会话="+serviceId+
+                (previous.isEmpty()?"":"，上次未记录正常结束="+previous+"，上次降音未结束="+pending));
+    }
+    private void closeSession(String reason){
+        if(closed)return;
+        closed=true;
+        playbackEvent("播放服务结束，原因="+reason+"，会话="+serviceId+"，进度="+mark+" ms");
+        if(serviceId.equals(prefs().getString("serviceId","")))
+            prefs().edit().remove("serviceId").remove("serviceDucked").commit();
+    }
+    private final Runnable duckCheck=()->{
+        if(duckAt>=0&&ducked&&!destroyed)playbackEvent("音频焦点：降音已持续 10 秒，播放中="+playing()+
+                "，引擎回读="+(audio==null?"未就绪":audio.volumeReading()));
+    };
+    private void finishDuck(String reason){
+        if(duckAt<0)return;
+        clock.removeCallbacks(duckCheck);
+        playbackEvent("音频焦点：降音持续 "+(SystemClock.elapsedRealtime()-duckAt)+" ms，结束原因="+reason);
+        duckAt=-1;
+        prefs().edit().remove("serviceDucked").commit();
+    }
     public void onCreate(){super.onCreate();
+        installCrashLogger(this);
+        openSession();
         audioManager=(AudioManager)getSystemService(AUDIO_SERVICE);
         registerReceiver(noisy,new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
         registerReceiver(shutdown,new IntentFilter(Intent.ACTION_SHUTDOWN));
@@ -89,21 +167,21 @@ public final class Deck extends Service {
         filter.addDataScheme("file");registerReceiver(storage,filter);
         java.io.File[] stale=getCacheDir().listFiles((dir,name)->(name.startsWith("playing-")||name.startsWith("softnet-")));if(stale!=null)for(java.io.File file:stale)file.delete();
         writer.execute(()->{ArrayList<Track> loaded=new ArrayList<>();int selected=0,position=0,playMode=1;String rev=UUID.randomUUID().toString(),error="";JSONArray next=new JSONArray(),past=new JSONArray();
-            try{byte[] bytes=Store.read(this,"deck-snapshot");
-                if(bytes==null){loaded.addAll(Track.unpack(Library.load(this,"queue")));selected=prefs().getInt("index",0);position=prefs().getInt("mark",0);playMode=prefs().getInt("mode",1);}
-                else{JSONObject state=new JSONObject(new String(bytes,"UTF-8"));loaded.addAll(Track.unpack(state.getJSONArray("queue")));rev=state.getString("revision");selected=state.optInt("index");position=state.optInt("mark");playMode=state.optInt("mode",1);next=state.optJSONArray("next");past=state.optJSONArray("history");
-                    byte[] checkpoint=Store.read(this,"deck-position");if(checkpoint!=null){JSONObject saved=new JSONObject(new String(checkpoint,"UTF-8"));if(rev.equals(saved.optString("revision"))){selected=saved.optInt("index",selected);position=saved.optInt("mark",position);playMode=saved.optInt("mode",playMode);next=saved.optJSONArray("next");past=saved.optJSONArray("history");}}
+            try{Object raw=Store.readJson(this,"deck-snapshot");
+                if(!(raw instanceof JSONObject)){loaded.addAll(Track.unpack(Library.load(this,"queue")));selected=prefs().getInt("index",0);position=prefs().getInt("mark",0);playMode=prefs().getInt("mode",1);}
+                else{JSONObject state=(JSONObject)raw;loaded.addAll(Track.unpack(state.getJSONArray("queue")));rev=state.getString("revision");selected=state.optInt("index");position=state.optInt("mark");playMode=state.optInt("mode",1);next=state.optJSONArray("next");past=state.optJSONArray("history");
+                    Object rawCheckpoint=Store.readJson(this,"deck-position");if(rawCheckpoint instanceof JSONObject){JSONObject saved=(JSONObject)rawCheckpoint;if(rev.equals(saved.optString("revision"))){selected=saved.optInt("index",selected);position=saved.optInt("mark",position);playMode=saved.optInt("mode",playMode);next=saved.optJSONArray("next");past=saved.optJSONArray("history");}}
                 }
             }catch(Exception e){error="播放记录读取失败，已保留原文件";Journal.event(this,error+" · "+e.getClass().getSimpleName());}
             final int n=selected,p=position,m=playMode;final String r=rev,warning=error;final JSONArray pending=next,previous=past;
-            clock.post(()->{if(destroyed)return;queue.addAll(loaded);index=Math.max(0,Math.min(n,queue.size()-1));mark=Math.max(0,p);mode=Math.max(0,Math.min(2,m));revision=r;restoreIndices(explicitNext,pending);restoreIndices(history,previous);restored=true;message=warning;Journal.event(this,"恢复播放队列 "+queue.size()+" 首，进度 "+mark+" ms");state();});
+            clock.post(()->{if(destroyed)return;queue.addAll(loaded);index=Math.max(0,Math.min(n,queue.size()-1));mark=Math.max(0,p);mode=Math.max(0,Math.min(2,m));revision=r;restoreIndices(explicitNext,pending);restoreIndices(history,previous);restored=true;message=warning;Journal.event(this,"恢复播放队列 "+queue.size()+" 首，进度 "+mark+" ms");SoftPlayer.warmup(this);state();});
         });
         session=new MediaSession(this,"NewSaltCar");session.setFlags(3);
         session.setCallback(new MediaSession.Callback(){
             public void onPlay(){resumeTrack();}public void onPause(){pauseTrack();}public void onSkipToNext(){step(1,false);}
             public void onSkipToPrevious(){step(-1,false);}public void onSeekTo(long p){seek((int)p);}
             public void onStop(){pauseTrack();}
-        });session.setActive(true);state();clock.postDelayed(checkpoint,3000);
+        });session.setActive(true);state();
     }
     public int onStartCommand(Intent i,int flags,int id){
         if(i!=null){String a=i.getAction();if("toggle".equals(a))toggle();if("next".equals(a))step(1,false);}
@@ -111,6 +189,8 @@ public final class Deck extends Service {
     }
     Track current(){return index>=0&&index<queue.size()?queue.get(index):null;}
     boolean playing(){return ready&&audio!=null&&audio.isPlaying();}
+    String audioSpec(){return ready&&audio!=null?audio.audioSpec():"";}
+    long loadingSince(){return requestAt;}
     int softwareFrames(){return audio==null?0:audio.decodedFrames();}
     int position(){return ready?audio.getCurrentPosition():mark;}
     int duration(){int actual=ready?Math.max(0,audio.getDuration()):0;return actual>0?actual:current()==null?0:Math.max(0,current().data.optInt("duration",0));}
@@ -118,7 +198,25 @@ public final class Deck extends Service {
     JSONObject positionState()throws Exception{return new JSONObject().put("revision",revision).put("index",index).put("mark",mark).put("mode",mode).put("next",new JSONArray(explicitNext)).put("history",new JSONArray(history));}
     void seek(int p){mark=Math.max(0,p);if(ready)audio.seekTo(mark);persist(false);state();}
     void saveMark(){mark=position();persist(false);}
-    void persist(boolean list){if(!restored)return;try{JSONObject snapshot=positionState();if(list)snapshot.put("queue",Track.pack(new ArrayList<>(queue)));writer.execute(()->{try{Store.save(this,list?"deck-snapshot":"deck-position",snapshot.toString().getBytes("UTF-8"));}catch(Exception e){Journal.event(this,"播放记录保存失败 · "+e.getClass().getSimpleName());clock.post(()->{if(!destroyed){message="播放记录尚未保存，请检查存储空间";state();}});}});}catch(Exception e){message="播放记录保存失败";}}
+    void persist(boolean list){
+        if(!restored)return;
+        final String rev=revision;
+        final int idx=index,mk=mark,md=mode;
+        final ArrayList<Integer> nextCopy=new ArrayList<>(explicitNext);
+        final ArrayList<Integer> histCopy=new ArrayList<>(history);
+        final ArrayList<Track> queueCopy=list?new ArrayList<>(queue):null;
+        writer.execute(()->{
+            try{
+                JSONObject snapshot=new JSONObject().put("revision",rev).put("index",idx).put("mark",mk).put("mode",md)
+                        .put("next",new JSONArray(nextCopy)).put("history",new JSONArray(histCopy));
+                if(queueCopy!=null)snapshot.put("queue",Track.pack(queueCopy));
+                Store.save(this,list?"deck-snapshot":"deck-position",snapshot.toString().getBytes("UTF-8"));
+            }catch(Exception e){
+                Journal.event(this,"播放记录保存失败 · "+e.getClass().getSimpleName());
+                clock.post(()->{if(!destroyed){message="播放记录尚未保存，请检查存储空间";state();}});
+            }
+        });
+    }
     void saveList(){revision=UUID.randomUUID().toString();persist(true);}
     void replace(List<Track> tracks,int selected){if(tracks.isEmpty()||!restored)return;release();queue.clear();queue.addAll(tracks);explicitNext.clear();history.clear();index=Math.max(0,Math.min(selected,queue.size()-1));mark=0;saveList();resumeTrack("手动选曲");}
     void shift(ArrayDeque<Integer> values,int at,int delta){ArrayDeque<Integer> copy=new ArrayDeque<>(values);values.clear();for(int n:copy){if(delta<0&&n==at)continue;values.add(n>=at?n+delta:n);}}
@@ -152,9 +250,11 @@ public final class Deck extends Service {
         int result=audioManager.requestAudioFocus(focusListener,AudioManager.STREAM_MUSIC,AudioManager.AUDIOFOCUS_GAIN);
         playbackEvent("音频焦点：申请媒体播放，结果="+(result==AudioManager.AUDIOFOCUS_REQUEST_GRANTED?"获准":"未获准"));
         if(result!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED)return false;
+        finishDuck("重新申请获准");
         hasFocus=true;focusPaused=false;ducked=false;return true;
     }
     private void abandonFocus(){
+        finishDuck("释放焦点");
         if(hasFocus||focusPaused||ducked)playbackEvent("音频焦点：释放");
         hasFocus=false;focusPaused=false;ducked=false;
         audioManager.abandonAudioFocus(focusListener);
@@ -165,7 +265,7 @@ public final class Deck extends Service {
             if(lower)playbackEvent("音频焦点：已标记降音，等待音频就绪");
             return;
         }
-        if(audio.setDucking(lower))playbackEvent("音频焦点："+(lower?"已应用降音，音乐通道增益 20%":"已恢复音乐通道增益至 100%"));
+        if(audio.setDucking(lower))playbackEvent("音频焦点："+(lower?"已应用降音，音乐通道增益 20%":"已恢复音乐通道增益至 100%")+"，引擎回读="+audio.volumeReading());
         else playbackEvent("音频焦点："+(lower?"降音未应用":"音量恢复未应用"));
     }
     void focusChanged(int change){
@@ -180,12 +280,18 @@ public final class Deck extends Service {
             playbackEvent("音频焦点：临时丢失，"+(wasPlaying&&!playing()?"音乐已暂停":"等待恢复后播放"));
         }else if(change==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK){
             playbackEvent("音频焦点：收到可降音通知");
+            if(duckAt<0){
+                duckAt=SystemClock.elapsedRealtime();
+                prefs().edit().putBoolean("serviceDucked",true).commit();
+                clock.postDelayed(duckCheck,10000);
+            }
             ducked=true;applyFocusVolume(true);
         }else if(change==AudioManager.AUDIOFOCUS_GAIN){
             boolean wasPaused=focusPaused;
             playbackEvent("音频焦点：恢复");
             hasFocus=true;focusPaused=false;
             if(ducked)applyFocusVolume(false);
+            finishDuck("焦点恢复");
             ducked=false;
             if(want&&ready){
                 audio.start();
@@ -196,6 +302,7 @@ public final class Deck extends Service {
     }
     String playbackStatus(){if(!message.isEmpty())return message;if(current()==null)return "尚未选择歌曲";if(!want)return "已暂停";if(focusPaused)return "等待其他音频结束";if(!ready)return "正在读取音频…";return playing()?(ducked?"正在播放 · 暂时降低音量":"正在播放"):"正在缓冲…";}
     void resumeTrack(){resumeTrack("播放或续播");}
+    boolean advanceClock(){return want&&ready&&!focusPaused;}
     private void resumeTrack(String trigger){if(!restored||storageRetryPending)return;Track track=current();if(track==null)return;
         if(!want)cancelStorageRetry();
         startTrack(track,trigger);
@@ -203,7 +310,8 @@ public final class Deck extends Service {
     private void startTrack(Track track,String trigger){
         if(!takeFocus()){want=false;cancelStorageRetry();message="其他应用正在使用音频，请稍后重试";state();return;}
         if(explicitNext.removeFirstOccurrence(index))persist(false);
-        playbackProblem="";Journal.event(this,(track.remote()?"服务器":"本地")+"播放请求，队列第 "+(index+1)+" 首，触发="+trigger+"，标题="+track.title().replaceAll("[\\r\\n]"," "));
+        if(!ready&&audio==null&&!loading)requestAt=SystemClock.elapsedRealtime();
+        playbackProblem="";playbackEvent((track.remote()?"服务器":"本地")+"播放请求，队列第 "+(index+1)+" 首，触发="+trigger+"，标题="+track.title().replaceAll("[\\r\\n]"," "));
         want=true;message="";startService(new Intent(this,Deck.class));
         if(ready){audio.setDucking(ducked);audio.start();state();return;}if(audio!=null||loading){state();return;}
         prepare(track);
@@ -258,20 +366,35 @@ public final class Deck extends Service {
     }
     String gainKey(Track track){return track.id()+"|"+track.get("mtime")+"|"+track.get("size");}
     void prepare(Track track){
-        if(prefs().getBoolean("replayGain",false)&&!track.remote()&&!gainCache.containsKey(gainKey(track))){
-            loading=true;final int token=generation;prepareTimeout=()->{if(token==generation&&loading)failed("标签读取超时");};clock.postDelayed(prepareTimeout,30000);state();
+        String key=gainKey(track);
+        boolean useGain=prefs().getBoolean("replayGain",false);
+        gainMs=0;
+        gainSource=useGain?(track.remote()?"服务器":"内存"):"关闭";
+        gainPending=false;
+        preparedPlayer=null;preparedTrack=null;preparedCopy=null;
+        if(useGain&&!track.remote()&&gainCache.get(key)==null){
+            loading=true;gainPending=true;final int token=generation;
+            boolean reusable=track.data.optLong("mtime")>0&&track.data.optLong("size")>0;
             reader.execute(()->{
                 if(token!=generation)return;
-                JSONObject tags=readGain(Uri.parse(track.id()),"预读");
+                long start=SystemClock.elapsedRealtime();
+                JSONObject saved=reusable?readSavedGain(key):null;
+                JSONObject tags=saved!=null?saved:readGain(Uri.parse(track.id()),"预读");
+                long cost=SystemClock.elapsedRealtime()-start;
                 clock.post(()->{
                     if(token!=generation)return;
-                    if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);
-                    loading=false;
-                    if(tags!=null)cacheGain(gainKey(track),tags);
-                    openPlayer(track,null);
+                    gainMs=cost;
+                    gainSource=saved!=null?"缓存":tags!=null?"文件":"待补读";
+                    gainPending=false;
+                    if(tags!=null)gainCache.put(key,tags);
+                    if(preparedPlayer!=null&&preparedPlayer==audio){
+                        SoftPlayer p=preparedPlayer;Track t=preparedTrack;java.io.File copy=preparedCopy;
+                        preparedPlayer=null;preparedTrack=null;preparedCopy=null;
+                        finishPrepared(p,t,copy);
+                    }
                 });
+                if(reusable&&saved==null&&tags!=null&&token==generation)saveGain(key,tags);
             });
-            return;
         }
         openPlayer(track,null);
     }
@@ -283,28 +406,91 @@ public final class Deck extends Service {
             return null;
         }
     }
-    private void cacheGain(String key,JSONObject tags){
-        if(gainCache.size()>=256)gainCache.clear();
-        gainCache.put(key,tags);
+    private void ensureDiskGainCache(){
+        if(diskGainCache!=null)return;
+        diskGainCache=new LinkedHashMap<String,JSONObject>(256,0.75f,true){
+            @Override protected boolean removeEldestEntry(Map.Entry<String,JSONObject> eldest){return size()>DISK_GAIN_LIMIT;}
+        };
+        java.io.File file=new java.io.File(getFilesDir(),"gain-cache-v2.json");
+        if(!file.exists())return;
+        try{
+            byte[] bytes=Library.bytes(new android.util.AtomicFile(file).openRead(),8*1024*1024);
+            JSONArray entries=new JSONArray(new String(bytes,"UTF-8"));
+            for(int i=0;i<entries.length();i++){
+                JSONObject item=entries.optJSONObject(i);
+                if(item==null)continue;
+                String k=item.optString("k","");
+                JSONObject t=item.optJSONObject("t");
+                if(!k.isEmpty()&&t!=null)diskGainCache.put(k,t);
+            }
+        }catch(Exception ignored){}
+    }
+    private void writeDiskGainCache(){
+        if(diskGainCache==null)return;
+        try{
+            JSONArray entries=new JSONArray();
+            for(Map.Entry<String,JSONObject> e:diskGainCache.entrySet())
+                entries.put(new JSONObject().put("k",e.getKey()).put("t",e.getValue()));
+            Store.write(new java.io.File(getFilesDir(),"gain-cache-v2.json"),entries.toString().getBytes("UTF-8"));
+        }catch(Exception ignored){}
+    }
+    private String gainSlot(String key){return "g"+(key.hashCode()&255);}
+    private JSONObject readLegacySavedGain(String key){
+        String record=getSharedPreferences("gain-v1",0).getString(gainSlot(key),null);
+        if(record==null)return null;
+        try{
+            JSONObject entry=new JSONObject(record);
+            return key.equals(entry.optString("key"))?entry.optJSONObject("tags"):null;
+        }catch(JSONException invalid){return null;}
+    }
+    private JSONObject readSavedGain(String key){
+        ensureDiskGainCache();
+        JSONObject found=diskGainCache.get(key);
+        if(found!=null)return found;
+        JSONObject legacy=readLegacySavedGain(key);
+        if(legacy!=null){
+            diskGainCache.put(key,legacy);
+            writeDiskGainCache();
+        }
+        return legacy;
+    }
+    private void saveGain(String key,JSONObject tags){
+        ensureDiskGainCache();
+        diskGainCache.put(key,tags);
+        writeDiskGainCache();
+    }
+    private void finishPrepared(SoftPlayer p,Track track,java.io.File localCopy){
+        if(audio!=p)return;
+        if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);
+        loading=false;
+        ready=true;
+        if(storageAttempts>0)playbackEvent("本地来源重试成功，队列第 "+(index+1)+" 首，第 "+storageAttempts+" 次");
+        cancelStorageRetry();message="";
+        if(localCopy!=null)Journal.event(this,"兼容路径播放成功：原路径读取或解码兼容问题已绕过");
+        try{
+            int actual=p.getDuration(),old=track.data.optInt("duration",0);
+            if(actual>0&&(old<=0||Math.abs(actual-old)>1000)){track.data.put("duration",actual);saveList();}
+        }catch(Exception ignored){}
+        refreshGain();
+        if(ducked)applyFocusVolume(true);
+        playbackEvent("音频已就绪，时长 "+p.getDuration()+" ms，准备耗时="+(SystemClock.elapsedRealtime()-requestAt)+
+                " ms，分段毫秒：ReplayGain="+gainMs+"("+gainSource+")，"+p.openingTimes());
+        if(mark>0)p.seekTo(mark);
+        if(want&&!focusPaused)p.start();else p.pause();
+        state();
     }
     private void openPlayer(Track track,java.io.File localCopy){
         try{SoftPlayer player=new SoftPlayer(this);audio=player;
+            player.requestAt=requestAt;
             player.setAudioStreamType(AudioManager.STREAM_MUSIC);
             player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);
             player.setOnPreparedListener(p->{
                 if(audio!=p)return;
-                if(prepareTimeout!=null)clock.removeCallbacks(prepareTimeout);
-                ready=true;
-                if(storageAttempts>0)playbackEvent("本地来源重试成功，队列第 "+(index+1)+" 首，第 "+storageAttempts+" 次");
-                cancelStorageRetry();message="";
-                if(localCopy!=null)Journal.event(this,"兼容路径播放成功：原路径读取或解码兼容问题已绕过");
-                try{if(p.getDuration()>0&&p.getDuration()!=track.data.optInt("duration",0)){track.data.put("duration",p.getDuration());saveList();}}catch(Exception ignored){}
-                refreshGain();
-                if(ducked)applyFocusVolume(true);
-                Journal.event(this,"音频已就绪，时长 "+p.getDuration()+" ms");
-                if(mark>0)p.seekTo(mark);
-                if(want&&!focusPaused)p.start();else p.pause();
-                state();
+                if(gainPending){
+                    preparedPlayer=p;preparedTrack=track;preparedCopy=localCopy;
+                    return;
+                }
+                finishPrepared(p,track,localCopy);
             });
             player.setOnCompletionListener(this::completed);
             player.setOnErrorListener((p,w,x)->{if(p==audio){playbackProblem=p.failureReason();Journal.event(this,"播放失败分类="+playbackProblem+"，阶段=prepare/play，输入="+(localCopy==null?"原始来源":"已复制本地文件")+"，what="+w+" extra="+x);fallback(track);}return true;});
@@ -387,7 +573,7 @@ public final class Deck extends Service {
     private void failed(String reason){if(ready)try{saveMark();}catch(Exception ignored){}release();want=false;abandonFocus();
         Journal.event(this,"播放最终失败："+reason);message=reason;stopForeground(true);notificationShown=false;state();}
     void release(){cancelStorageRetry();releaseAudio();}
-    private void releaseAudio(){if(prepareTimeout!=null){clock.removeCallbacks(prepareTimeout);prepareTimeout=null;}appliedGainDb=0;releaseGain();generation++;loading=false;copied=false;ready=false;if(audio!=null){audio.release();audio=null;}if(cached!=null){cached.delete();cached=null;}}
+    private void releaseAudio(){if(prepareTimeout!=null){clock.removeCallbacks(prepareTimeout);prepareTimeout=null;}appliedGainDb=0;releaseGain();generation++;gainPending=false;preparedPlayer=null;preparedTrack=null;preparedCopy=null;loading=false;copied=false;ready=false;if(audio!=null){audio.release();audio=null;}if(cached!=null){cached.delete();cached=null;}}
     void releaseGain(){}
     void refreshGain(){
         if(audio==null||!ready)return;
@@ -396,7 +582,8 @@ public final class Deck extends Service {
         JSONObject remote=track.data.optJSONObject("replayGain");
         if(track.remote()){applyGain(player,remote);return;}
         String key=gainKey(track);
-        if(gainCache.containsKey(key)){applyGain(player,gainCache.get(key));return;}
+        JSONObject memory=gainCache.get(key);
+        if(memory!=null){applyGain(player,memory);return;}
         applyGain(player,null);
         Uri source=cached!=null?Uri.fromFile(cached):Uri.parse(track.id());
         int token=generation;
@@ -406,7 +593,7 @@ public final class Deck extends Service {
             if(tags==null)return;
             clock.post(()->{
                 if(audio!=player)return;
-                cacheGain(key,tags);
+                gainCache.put(key,tags);
                 if(prefs().getBoolean("replayGain",false))applyGain(player,tags);
             });
         });
@@ -455,6 +642,7 @@ public final class Deck extends Service {
         });
     }
     void state(){
+        scheduleCheckpoint();
         Track t=current();
         long actions=PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_SKIP_TO_NEXT|PlaybackState.ACTION_SKIP_TO_PREVIOUS|PlaybackState.ACTION_SEEK_TO;
         int s=t==null?PlaybackState.STATE_STOPPED:playing()?PlaybackState.STATE_PLAYING:want&&!focusPaused?PlaybackState.STATE_BUFFERING:PlaybackState.STATE_PAUSED;
@@ -537,6 +725,18 @@ public final class Deck extends Service {
         if(want||keepForeground)startForeground(7,n);else nm.notify(7,n);
         notificationShown=true;notificationPlaying=want;
     }
-    public void onDestroy(){destroyed=true;closeCapsule();artworkReader.shutdownNow();unregisterReceiver(storage);unregisterReceiver(shutdown);unregisterReceiver(noisy);clock.removeCallbacksAndMessages(null);saveMark();release();abandonFocus();reader.shutdownNow();session.release();stopForeground(true);super.onDestroy();}
+    @Override public void onTrimMemory(int level){
+        super.onTrimMemory(level);
+        if(level>=ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)playbackEvent("系统内存紧张，trim="+level+"，播放中="+playing()+"，降音="+ducked);
+    }
+    @Override public void onLowMemory(){
+        super.onLowMemory();
+        playbackEvent("系统低内存警告，播放中="+playing()+"，降音="+ducked);
+    }
+    @Override public void onTaskRemoved(Intent rootIntent){
+        super.onTaskRemoved(rootIntent);
+        playbackEvent("任务卡片被移除，播放中="+playing()+"，降音="+ducked);
+    }
+    public void onDestroy(){destroyed=true;closeCapsule();artworkReader.shutdownNow();unregisterReceiver(storage);unregisterReceiver(shutdown);unregisterReceiver(noisy);clock.removeCallbacksAndMessages(null);saveMark();release();abandonFocus();closeSession("服务销毁");reader.shutdownNow();session.release();stopForeground(true);super.onDestroy();}
 }
 

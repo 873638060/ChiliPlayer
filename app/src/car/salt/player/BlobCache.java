@@ -12,8 +12,9 @@ final class BlobCache {
     static final Object[] locks=new Object[16];
     static {for(int i=0;i<locks.length;i++)locks[i]=new Object();}
     static String hash(String key)throws Exception{StringBuilder s=new StringBuilder();for(byte b:MessageDigest.getInstance("SHA-256").digest(key.getBytes("UTF-8")))s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
+    static Object lockFor(String key){return locks[(key.hashCode()&0x7fffffff)%locks.length];}
     static byte[] get(Context context,String key,int limit,Loader loader)throws Exception{
-        synchronized(locks[(key.hashCode()&0x7fffffff)%locks.length]){
+        synchronized(lockFor(key)){
             File dir=new File(context.getCacheDir(),"media-blobs");dir.mkdirs();File target=new File(dir,hash(key));AtomicFile file=new AtomicFile(target);
             try{byte[] bytes=Library.bytes(file.openRead(),limit);target.setLastModified(System.currentTimeMillis());return bytes;}catch(IOException ignored){}
             byte[] bytes=loader.load();if(bytes==null||bytes.length==0||bytes.length>limit)return null;

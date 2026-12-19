@@ -12,6 +12,10 @@ import java.net.URL;
 
 final class CoverArt {
     private static final int MAX_BYTES = 4 * 1024 * 1024;
+    private static final android.util.LruCache<String,Bitmap> playerCovers=
+            new android.util.LruCache<String,Bitmap>(768*1024){
+                @Override protected int sizeOf(String key,Bitmap b){return b.getByteCount();}
+            };
 
     static String key(Track track) {
         if (track.remote()) {
@@ -24,7 +28,26 @@ final class CoverArt {
     static Bitmap read(Context context, Track track, int limit) throws Exception {
         String key = key(track);
         if (key == null) return null;
-        byte[] data = BlobCache.get(context, "cover|" + key, MAX_BYTES, () -> bytes(context, track));
+        String blobKey="cover|"+key;
+        synchronized(BlobCache.lockFor(blobKey)){
+            if(Thread.currentThread().isInterrupted())return null;
+            Bitmap image=limit<=384?playerCovers.get(key):null;
+            if(image==null){
+                byte[] data=BlobCache.get(context,blobKey,MAX_BYTES,()->bytes(context,track));
+                if(Thread.currentThread().isInterrupted())return null;
+                boolean shared=limit>=256&&limit<=384;
+                image=decode(data,shared?384:limit);
+                if(image!=null&&shared)playerCovers.put(key,image);
+            }
+            if(image==null)return null;
+            int longest=Math.max(image.getWidth(),image.getHeight());
+            if(longest<=limit)return image;
+            return Bitmap.createScaledBitmap(image,Math.max(1,image.getWidth()*limit/longest),
+                    Math.max(1,image.getHeight()*limit/longest),true);
+        }
+    }
+
+    private static Bitmap decode(byte[] data,int limit){
         if (data == null) return null;
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;

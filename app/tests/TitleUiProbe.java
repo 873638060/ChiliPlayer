@@ -56,8 +56,8 @@ public class TitleUiProbe extends Probe {
                 for(RelativeSizeSpan span:words.getSpans(0,words.length(),RelativeSizeSpan.class))
                     if(Math.abs(span.getSizeChange()-14f/16f)<.001f)inactiveTranslations++;
                 check(inactiveTranslations==2&&words.getSpanStart(h.activeOriginalSize)>=0&&words.getSpanStart(h.activeTranslationSize)>=0,"both translations and the current lyric pair have independent sizes");
-                int expectedAlpha=h.getPreferences(0).getBoolean("dark",false)?148:158;
-                check(android.graphics.Color.alpha(h.lyricsText.getCurrentTextColor())==expectedAlpha,"inactive lyric opacity follows theme");
+                int color=h.lyricsText.getCurrentTextColor();
+                check(color==0xff455b66||color==0xffb4c5cb,"inactive lyrics use the high contrast day or night color");
                 Bitmap picture=Bitmap.createBitmap(h.root.getWidth(),h.root.getHeight(),Bitmap.Config.ARGB_8888);
                 try(OutputStream out=new FileOutputStream(new File(c.getExternalFilesDir(null),"bilingual.png"))){
                     h.root.draw(new Canvas(picture));picture.compress(Bitmap.CompressFormat.PNG,100,out);

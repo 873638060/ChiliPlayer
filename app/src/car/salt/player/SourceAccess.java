@@ -38,6 +38,19 @@ final class SourceAccess {
     static void remember(Uri original,Uri resolved){recent.put(original.toString(),resolved);}
     static void clearRoutes(){recent.evictAll();volumePreference.clear();}
     static void clearRoute(Uri original){recent.remove(original.toString());}
+    // A successful tag read can supply the audio descriptor route for the same document.
+    // A failed fast open always falls back to fresh volume and permission resolution.
+    static Uri lastVerified(Uri original){
+        if(!"content".equals(original.getScheme()))return null;
+        Uri route=recent.get(original.toString());
+        if(route!=null&&"file".equals(route.getScheme())){
+            try{
+                File file=new File(route.getPath());
+                if(!file.getCanonicalFile().equals(file))return null;
+            }catch(IOException|SecurityException e){return null;}
+        }
+        return route;
+    }
     private static String routeKind(String label){
         if(label==null)return "";
         int hash=label.indexOf('#');
@@ -198,6 +211,7 @@ final class SourceAccess {
         catch(SecurityException ignored){return false;}
     }
 
+    static String storageSnapshot(Context context,Uri original){return resolve(context,original).describe();}
     static List<Uri> candidates(Context context,Uri original){return resolve(context,original).ordered();}
     static boolean matchesMount(Context context,Uri original,StorageRoutes.Mount mount){
         if(original==null||mount==null)return false;

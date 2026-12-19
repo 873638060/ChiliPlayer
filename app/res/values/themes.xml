@@ -17,8 +17,14 @@
     </style>
     <style name="PlayerDialogDay" parent="@android:style/Theme.Material.Light.Dialog.Alert">
         <item name="android:colorAccent">@color/accent_day</item>
+        <item name="android:windowAnimationStyle">@style/ChiliDialogMotion</item>
     </style>
     <style name="PlayerDialogNight" parent="@android:style/Theme.Material.Dialog.Alert">
         <item name="android:colorAccent">@color/accent_night</item>
+        <item name="android:windowAnimationStyle">@style/ChiliDialogMotion</item>
+    </style>
+    <style name="ChiliDialogMotion" parent="@android:style/Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/dialog_in</item>
+        <item name="android:windowExitAnimation">@anim/dialog_out</item>
     </style>
 </resources>

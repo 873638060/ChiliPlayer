@@ -25,6 +25,16 @@ public class AuditProbe extends Instrumentation {
     Object field(Object target,String name)throws Exception{Field f=target.getClass().getDeclaredField(name);f.setAccessible(true);return f.get(target);}
     SoftPlayer player()throws Exception{return (SoftPlayer)field(home.deck,"audio");}
     void play()throws Exception{main(()->{home.deck.mode=0;home.deck.replace(Arrays.asList(track),0);});until(()->home.deck.playing());}
+    String elapsed(){
+        if(home.portrait()){
+            View first=((ViewGroup)home.clockText.getParent()).getChildAt(0);
+            if(first instanceof android.widget.TextView)return ((android.widget.TextView)first).getText().toString();
+        }
+        return home.clockText.getText().toString().split(" / ",2)[0];
+    }
+    int miniLevel(){
+        return ((android.graphics.drawable.LayerDrawable)home.bar.getBackground()).getDrawable(1).getLevel();
+    }
     void screenshot(String name)throws Exception{until(()->home.root.getWidth()>0&&home.root.getHeight()>0);main(()->{android.graphics.Bitmap bitmap=android.graphics.Bitmap.createBitmap(home.root.getWidth(),home.root.getHeight(),android.graphics.Bitmap.Config.ARGB_8888);home.root.draw(new android.graphics.Canvas(bitmap));try(OutputStream out=new FileOutputStream(new File(getTargetContext().getExternalFilesDir(null),name))){bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out);}bitmap.recycle();});}
     public void onStart(){Bundle result=new Bundle();try{
         Context c=getTargetContext();File file=new File(c.getFilesDir(),"audit.wav");try(InputStream in=getContext().getAssets().open("03 Waves.wav");OutputStream out=new FileOutputStream(file)){byte[] b=new byte[65536];int n;while((n=in.read(b))>0)out.write(b,0,n);}
@@ -61,16 +71,28 @@ public class AuditProbe extends Instrumentation {
             });
             test("Background freezes view updates while audio keeps playing; return refreshes",()->{
                 play();main(()->home.go("播放"));waitForIdleSync();String[] text={""};
-                main(()->{text[0]=home.clockText.getText().toString();callActivityOnStop(home);home.deck.seek(12000);});Thread.sleep(1600);
-                main(()->{check(home.clockText.getText().toString().equals(text[0]),"background view was refreshed");check(home.deck.playing(),"background stopped audio");callActivityOnStart(home);home.deck.pauseTrack();check(home.clockText.getText().toString().contains("已暂停")&&!home.clockText.getText().toString().equals(text[0]),"return did not refresh playback status");});
+                main(()->{text[0]=elapsed();callActivityOnStop(home);home.deck.seek(12000);});Thread.sleep(1600);
+                main(()->{check(elapsed().equals(text[0]),"background view was refreshed");check(home.deck.playing(),"background stopped audio");callActivityOnStart(home);home.deck.pauseTrack();check(home.clockText.getText().toString().contains("已暂停")&&!elapsed().equals(text[0]),"return did not refresh playback status");});
             });
             test("Reopened activity refreshes progress when service was already playing",()->{
                 play();main(()->home.finish());waitForIdleSync();
                 home=(Home)startActivitySync(new Intent(c,Home.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));until(()->home.deck!=null&&home.deck.playing());
-                main(()->home.go("播放"));waitForIdleSync();String[] text={""};main(()->text[0]=home.clockText.getText().toString());
-                until(()->home.clockText!=null&&!home.clockText.getText().toString().equals(text[0]));
+                main(()->home.go("播放"));waitForIdleSync();
+                String[] text={""};int[] progress={0};
+                main(()->{text[0]=elapsed();progress[0]=home.seek.getProgress();});
+                until(()->home.clockText!=null&&home.seek.getProgress()>progress[0]&&!elapsed().equals(text[0])&&elapsed().equals(home.time(home.seek.getProgress())));
             });
-            screenshot("audit-player.png");main(()->home.go("本地"));waitForIdleSync();screenshot("audit-list.png");
+            if(home.portrait())test("Portrait player uses expanded artwork when no lyrics exist",()->{
+                until(()->home.lyricScroll.getVisibility()==View.GONE&&home.art.getWidth()>home.dp(140));
+            });
+            screenshot("audit-player.png");main(()->home.go("本地"));waitForIdleSync();
+            if(home.portrait())test("Portrait mini progress advances and freezes when paused",()->{
+                int[] level={0};
+                main(()->level[0]=miniLevel());until(()->miniLevel()>level[0]);
+                main(()->{home.deck.pauseTrack();level[0]=miniLevel();});Thread.sleep(1200);
+                main(()->check(miniLevel()==level[0]&&level[0]>0,"progress after pause"));
+            });
+            screenshot("audit-list.png");
         }
         main(()->home.deck.pauseTrack());
     }catch(Throwable ex){failures++;report.append(android.util.Log.getStackTraceString(ex));}
