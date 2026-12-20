@@ -1,11 +1,11 @@
-轻椒音乐 / ChiliPlayer 0.8.5
+轻椒音乐 / ChiliPlayer 0.8.7
 当前唯一活动源码目录：app/。统一ARM32＋ARM64，无独立系统/软解版本线。
 
-安装包与校验文件见 https://github.com/873638060/ChiliPlayer/releases/tag/v0.8.5。
-ChiliPlayer-0.8.5.apk 共 1,267,547 字节，SHA256 为 128ad0d972594a1fe794da2635220fb57563a782725564696c91d262ab76f639。
-播放页新增队列弹窗、音频规格与 ReplayGain 展示、歌词点击跳转和可开关的封面氛围底色。曲库支持定位当前播放，迷你播放条支持滑动切歌。
-0.8.5 / 38 沿用包名 car.salt.player 和原证书，Android 6.0/API 23 起，支持 ARM32 和 ARM64。
-Robolectric 离线回归 154 项通过，v1/v2/v3 签名、ZIP 对齐和 12 个原生库已核验。0.8.5 尚未安装到真实手机或车机，滑动切歌、封面氛围和车机触控待实测。
+安装包与校验文件见 https://github.com/873638060/ChiliPlayer/releases/tag/v0.8.7。
+ChiliPlayer-0.8.7.apk 共 1,316,699 字节，SHA256 为 f94179fcbe116f10584754169a79989748b3cd87a7ee66ef0a121218d3d9142a。
+播放页顶栏按钮对称内收，支持查看随机播放顺序、音频规格与 ReplayGain 展示、歌词点击跳转和可开关的封面氛围底色。曲库支持定位当前播放，迷你播放条支持滑动切歌。
+0.8.7 / 40 沿用包名 car.salt.player 和原证书，Android 6.0/API 23 起，支持 ARM32 和 ARM64。
+Robolectric 离线回归 168 项通过，v1/v2/v3 签名、ZIP 对齐和 12 个原生库已核验。0.8.7 尚未安装到真实手机或车机，顶栏触控、横竖屏切换和车机操作待实测。
 发布详情与最新验证状态见 ../更新日志.md 和 ../README.md；编译前必须重读这些文件及 version.json，并检查 dist 最新正式 APK 实际版本，不能依据旧聊天版本编译。版本规则见 VERSIONING.txt。
 
 构建

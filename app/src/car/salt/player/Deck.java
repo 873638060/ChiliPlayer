@@ -166,15 +166,15 @@ public final class Deck extends Service {
         filter.addAction(Intent.ACTION_MEDIA_REMOVED);filter.addAction(Intent.ACTION_MEDIA_BAD_REMOVAL);
         filter.addDataScheme("file");registerReceiver(storage,filter);
         java.io.File[] stale=getCacheDir().listFiles((dir,name)->(name.startsWith("playing-")||name.startsWith("softnet-")));if(stale!=null)for(java.io.File file:stale)file.delete();
-        writer.execute(()->{ArrayList<Track> loaded=new ArrayList<>();int selected=0,position=0,playMode=1;String rev=UUID.randomUUID().toString(),error="";JSONArray next=new JSONArray(),past=new JSONArray();
+        writer.execute(()->{ArrayList<Track> loaded=new ArrayList<>();int selected=0,position=0,playMode=1;String rev=UUID.randomUUID().toString(),error="";JSONArray next=new JSONArray(),past=new JSONArray(),sequence=null;
             try{Object raw=Store.readJson(this,"deck-snapshot");
                 if(!(raw instanceof JSONObject)){loaded.addAll(Track.unpack(Library.load(this,"queue")));selected=prefs().getInt("index",0);position=prefs().getInt("mark",0);playMode=prefs().getInt("mode",1);}
-                else{JSONObject state=(JSONObject)raw;loaded.addAll(Track.unpack(state.getJSONArray("queue")));rev=state.getString("revision");selected=state.optInt("index");position=state.optInt("mark");playMode=state.optInt("mode",1);next=state.optJSONArray("next");past=state.optJSONArray("history");
+                else{JSONObject state=(JSONObject)raw;loaded.addAll(Track.unpack(state.getJSONArray("queue")));sequence=state.optJSONArray("order");rev=state.getString("revision");selected=state.optInt("index");position=state.optInt("mark");playMode=state.optInt("mode",1);next=state.optJSONArray("next");past=state.optJSONArray("history");
                     Object rawCheckpoint=Store.readJson(this,"deck-position");if(rawCheckpoint instanceof JSONObject){JSONObject saved=(JSONObject)rawCheckpoint;if(rev.equals(saved.optString("revision"))){selected=saved.optInt("index",selected);position=saved.optInt("mark",position);playMode=saved.optInt("mode",playMode);next=saved.optJSONArray("next");past=saved.optJSONArray("history");}}
                 }
             }catch(Exception e){error="播放记录读取失败，已保留原文件";Journal.event(this,error+" · "+e.getClass().getSimpleName());}
-            final int n=selected,p=position,m=playMode;final String r=rev,warning=error;final JSONArray pending=next,previous=past;
-            clock.post(()->{if(destroyed)return;queue.addAll(loaded);index=Math.max(0,Math.min(n,queue.size()-1));mark=Math.max(0,p);mode=Math.max(0,Math.min(2,m));revision=r;restoreIndices(explicitNext,pending);restoreIndices(history,previous);restored=true;message=warning;Journal.event(this,"恢复播放队列 "+queue.size()+" 首，进度 "+mark+" ms");SoftPlayer.warmup(this);state();});
+            final int n=selected,p=position,m=playMode;final String r=rev,warning=error;final JSONArray pending=next,previous=past,savedOrder=sequence;
+            clock.post(()->{if(destroyed)return;queue.addAll(loaded);index=Math.max(0,Math.min(n,queue.size()-1));mark=Math.max(0,p);mode=Math.max(0,Math.min(2,m));revision=r;restoreIndices(explicitNext,pending);restoreIndices(history,previous);restored=true;if(warning.isEmpty())restoreOrder(savedOrder);else resetOrder(mode==1,index);message=warning;Journal.event(this,"恢复播放队列 "+queue.size()+" 首，进度 "+mark+" ms");SoftPlayer.warmup(this);state();});
         });
         session=new MediaSession(this,"NewSaltCar");session.setFlags(3);
         session.setCallback(new MediaSession.Callback(){
@@ -204,12 +204,13 @@ public final class Deck extends Service {
         final int idx=index,mk=mark,md=mode;
         final ArrayList<Integer> nextCopy=new ArrayList<>(explicitNext);
         final ArrayList<Integer> histCopy=new ArrayList<>(history);
+        final ArrayList<Integer> orderCopy=list?new ArrayList<>(order):null;
         final ArrayList<Track> queueCopy=list?new ArrayList<>(queue):null;
         writer.execute(()->{
             try{
                 JSONObject snapshot=new JSONObject().put("revision",rev).put("index",idx).put("mark",mk).put("mode",md)
                         .put("next",new JSONArray(nextCopy)).put("history",new JSONArray(histCopy));
-                if(queueCopy!=null)snapshot.put("queue",Track.pack(queueCopy));
+                if(queueCopy!=null)snapshot.put("queue",Track.pack(queueCopy)).put("order",new JSONArray(orderCopy));
                 Store.save(this,list?"deck-snapshot":"deck-position",snapshot.toString().getBytes("UTF-8"));
             }catch(Exception e){
                 Journal.event(this,"播放记录保存失败 · "+e.getClass().getSimpleName());
@@ -218,22 +219,134 @@ public final class Deck extends Service {
         });
     }
     void saveList(){revision=UUID.randomUUID().toString();persist(true);}
-    void replace(List<Track> tracks,int selected){if(tracks.isEmpty()||!restored)return;release();queue.clear();queue.addAll(tracks);explicitNext.clear();history.clear();index=Math.max(0,Math.min(selected,queue.size()-1));mark=0;saveList();resumeTrack("手动选曲");}
-    void shift(ArrayDeque<Integer> values,int at,int delta){ArrayDeque<Integer> copy=new ArrayDeque<>(values);values.clear();for(int n:copy){if(delta<0&&n==at)continue;values.add(n>=at?n+delta:n);}}
-    void insert(Track t){if(!restored)return;if(queue.isEmpty()){queue.add(t);index=0;mark=0;}else{int at=index+1;shift(explicitNext,at,1);shift(history,at,1);queue.add(at,t);explicitNext.addFirst(at);}saveList();state();}
-    void remove(int n){if(!restored||n<0||n>=queue.size())return;mark=position();boolean active=n==index;
-        queue.remove(n);shift(explicitNext,n,-1);shift(history,n,-1);if(n<index)index--;if(active){release();mark=0;want=false;abandonFocus();index=Math.min(index,Math.max(0,queue.size()-1));stopForeground(true);notificationShown=false;}
-        saveList();state();}
+    // queue stays in source order. All navigation and display use these source indices.
+    final ArrayList<Integer> order=new ArrayList<>();
+    private void resetOrder(boolean shuffle,int first){
+        order.clear();
+        for(int i=0;i<queue.size();i++)order.add(i);
+        if(shuffle&&!order.isEmpty()){
+            Collections.shuffle(order,random);
+            Collections.swap(order,0,order.indexOf(first));
+        }
+        placePending();
+    }
+    private void placePending(){
+        if(explicitNext.isEmpty())return;
+        explicitNext.removeFirstOccurrence(index);
+        order.removeAll(new HashSet<>(explicitNext));
+        order.addAll(order.indexOf(index)+1,explicitNext);
+    }
+    void restoreOrder(JSONArray saved){
+        order.clear();
+        if(saved!=null&&saved.length()==queue.size()){
+            boolean[] seen=new boolean[queue.size()];
+            for(int i=0;i<saved.length();i++){
+                int n=saved.optInt(i,-1);
+                if(n<0||n>=seen.length||seen[n])break;
+                seen[n]=true;order.add(n);
+            }
+        }
+        if(order.size()!=queue.size()){
+            resetOrder(mode==1,index);
+            saveList();
+        }
+    }
+    int cursor(){
+        if(order.size()!=queue.size())resetOrder(mode==1,index);
+        return order.indexOf(index);
+    }
+    void cycleMode(){
+        if(!restored)return;
+        mode=(mode+1)%3;
+        if(mode!=2)resetOrder(mode==1,index);
+        mark=position();saveList();state();
+    }
+    void replace(List<Track> tracks,int selected){
+        if(tracks.isEmpty()||!restored)return;
+        release();queue.clear();queue.addAll(tracks);explicitNext.clear();history.clear();
+        index=Math.max(0,Math.min(selected,queue.size()-1));mark=0;
+        resetOrder(mode==1,index);saveList();resumeTrack("手动选曲");
+    }
+    void shift(ArrayDeque<Integer> values,int at,int delta){
+        ArrayDeque<Integer> copy=new ArrayDeque<>(values);values.clear();
+        for(int n:copy){if(delta<0&&n==at)continue;values.add(n>=at?n+delta:n);}
+    }
+    void insert(Track t){
+        if(!restored)return;
+        int pos=cursor(),at=-1;
+        String key=t.mediaKey();
+        for(int i=pos+1;i<order.size();i++){
+            if(queue.get(order.get(i)).mediaKey().equals(key)){at=order.remove(i);break;}
+        }
+        if(at<0){
+            at=index+1;
+            if(queue.isEmpty())at=0;
+            shift(explicitNext,at,1);shift(history,at,1);
+            for(int i=0;i<order.size();i++)if(order.get(i)>=at)order.set(i,order.get(i)+1);
+            queue.add(at,t);
+        }
+        order.add(pos+1,at);
+        if(pos>=0){explicitNext.removeFirstOccurrence(at);explicitNext.addFirst(at);}
+        mark=position();saveList();state();
+    }
+    private void stopQueue(){
+        release();mark=0;want=false;abandonFocus();stopForeground(true);notificationShown=false;
+    }
+    void clearQueue(){
+        if(!restored)return;
+        stopQueue();queue.clear();order.clear();explicitNext.clear();history.clear();index=0;
+        saveList();state();
+    }
+    void remove(int n){
+        if(!restored||n<0||n>=queue.size())return;
+        int pos=cursor();mark=position();
+        queue.remove(n);order.remove(Integer.valueOf(n));
+        for(int i=0;i<order.size();i++)if(order.get(i)>n)order.set(i,order.get(i)-1);
+        shift(explicitNext,n,-1);shift(history,n,-1);
+        if(n==index){
+            stopQueue();index=order.isEmpty()?0:order.get(pos%order.size());
+            explicitNext.removeFirstOccurrence(index);
+        }else if(n<index)index--;
+        saveList();state();
+    }
     void select(int n){select(n,"手动选曲");}
-    private void select(int n,String trigger){if(!restored||n<0||n>=queue.size())return;if(n!=index){history.addLast(index);while(history.size()>256)history.removeFirst();}activate(n,trigger);}
-    private void activate(int n,String trigger){release();index=n;mark=0;saveMark();resumeTrack(trigger);}
-    void step(int delta,boolean finished){if(!restored||queue.isEmpty())return;
-        if(delta<0&&!history.isEmpty()){activate(history.removeLast(),"手动切歌");return;}
-        int next=(index+delta+queue.size())%queue.size();
-        if(delta>0&&!explicitNext.isEmpty())next=explicitNext.removeFirst();
-        else if(finished&&mode==2)next=index;
-        else if(mode==1&&queue.size()>1&&delta>0)next=(index+1+random.nextInt(queue.size()-1))%queue.size();
-        select(next,finished?"自动续播":"手动切歌");}
+    private void select(int n,String trigger){
+        if(!restored||n<0||n>=queue.size())return;
+        if(n!=index){history.addLast(index);while(history.size()>256)history.removeFirst();}
+        activate(n,trigger);
+    }
+    private void activate(int n,String trigger){
+        release();index=n;mark=0;
+        explicitNext.removeFirstOccurrence(n);
+        if(!explicitNext.isEmpty()){placePending();saveList();}else saveMark();
+        resumeTrack(trigger);
+    }
+    int nextIndex(){
+        int pos=cursor();
+        if(pos<0)return -1;
+        if(pos+1<order.size())return order.get(pos+1);
+        // Stable round boundary preview, including across process restarts.
+        if(mode==1&&pos>0)return order.get(new Random(revision.hashCode()).nextInt(pos));
+        return order.get(0);
+    }
+    void step(int delta,boolean finished){
+        if(!restored||queue.isEmpty())return;
+        int pos=cursor();
+        if(delta<0){
+            int previous=history.isEmpty()?order.get((pos+order.size()-1)%order.size()):history.removeLast();
+            if(mode==1&&previous!=index&&order.indexOf(previous)!=pos-1){
+                order.remove(Integer.valueOf(previous));order.add(order.indexOf(index),previous);saveList();
+            }
+            activate(previous,"手动切歌");return;
+        }
+        int next=finished&&mode==2&&explicitNext.isEmpty()?index:nextIndex();
+        if(mode==1&&pos==order.size()-1&&order.size()>1){
+            resetOrder(true,next);
+            history.addLast(index);while(history.size()>256)history.removeFirst();
+            release();index=next;mark=0;saveList();resumeTrack(finished?"自动续播":"手动切歌");return;
+        }
+        select(next,finished?"自动续播":"手动切歌");
+    }
     void toggle(){if(want)pauseTrack();else resumeTrack();}
     void pauseTrack(){
         if(storageFailureAt>=0){release();message="";}
