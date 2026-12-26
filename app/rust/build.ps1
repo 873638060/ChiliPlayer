@@ -29,8 +29,12 @@ try {
         $classes = (New-Item -ItemType Directory -Force "$work/bridge-check").FullName
         Invoke-Checked "$jdk/bin/javac.exe" @('-encoding','UTF-8','--release','8','-d',$classes,
             "$root/app/src/car/salt/player/RustBridge.java","$PSScriptRoot/tests/QueueBridgeCheck.java",
-            "$PSScriptRoot/tests/QueueFaultCheck.java")
+            "$PSScriptRoot/tests/QueueFaultCheck.java","$PSScriptRoot/tests/QueueExitCheck.java",
+            "$PSScriptRoot/tests/QueueSoakCheck.java")
         Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueBridgeCheck')
+        $markers = (New-Item -ItemType Directory -Path (Join-Path $classes ([guid]::NewGuid().ToString('N')))).FullName
+        Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xmx96m','-Xcheck:jni',
+            "-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueSoakCheck',$markers)
         # Each JVM loads exactly one library. The deliberately old fixture never enters rust-libs.
         $old = (New-Item -ItemType Directory -Force "$work/bridge-check/protocol2").FullName
         Invoke-Checked (Get-Command rustc.exe -ErrorAction Stop).Source @('--edition=2021','--crate-type','cdylib',
@@ -43,6 +47,25 @@ try {
             }
             Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',
                 "-Djava.library.path=$library",'-cp',$classes,'car.salt.player.QueueFaultCheck',$case)
+        }
+        # Simulate interruption inside JNI in an isolated desktop JVM only.
+        $fixture = (New-Item -ItemType Directory -Force "$classes/native-exit").FullName
+        Invoke-Checked (Get-Command rustc.exe -ErrorAction Stop).Source @('--edition=2021','--crate-type','cdylib',
+            '--crate-name','chili_core','-o',"$fixture/chili_core.dll","$PSScriptRoot/tests/exit_fixture.rs")
+        foreach ($case in @('exit','blocked','recovered','normal-error')) {
+            $library = switch ($case) {
+                'recovered'    { "$target/debug" }
+                'normal-error' { "$classes/no-library" }
+                default        { $fixture }
+            }
+            & {
+                # PowerShell 7 may otherwise throw before we can check the deliberate exit.
+                $PSNativeCommandUseErrorActionPreference = $false
+                & "$jdk/bin/java.exe" --enable-native-access=ALL-UNNAMED -Xcheck:jni "-Djava.library.path=$library" -cp $classes car.salt.player.QueueExitCheck $case $markers
+                $expected = if ($case -eq 'exit') { 86 } else { 0 }
+                if ($LASTEXITCODE -ne $expected) { throw "JNI $case returned $LASTEXITCODE instead of $expected" }
+                if ($case -eq 'exit') { 'OK: isolated JNI exit (86)' }
+            }
         }
     } else {
         if (!$Ndk) { $Ndk = $env:ANDROID_NDK_ROOT }

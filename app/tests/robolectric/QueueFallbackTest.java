@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import java.io.File;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,6 +19,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.*;
 import static org.junit.Assert.*;
@@ -33,12 +35,13 @@ import static org.robolectric.Shadows.shadowOf;
 public class QueueFallbackTest {
     @Implements(Journal.class)
     public static class Events {
-        static volatile int missing;
+        static volatile int missing,interrupted;
         static volatile String last;
         @Implementation protected static void event(Context context,String message){
-            if(message.contains("Rust")){
+            if(message.contains("Rust")||message.contains("上次 JNI 调用未完成")){
                 last=message;
                 if(message.contains("UnsatisfiedLinkError"))missing++;
+                if(message.contains("上次 JNI 调用未完成"))interrupted++;
             }
         }
     }
@@ -73,17 +76,22 @@ public class QueueFallbackTest {
     private ServiceController<Deck> service;
     private Deck deck;
     private RustBridge bridge;
+    private int versionCode;
+    private File pending;
 
     @Before public void setUp()throws Exception{
-        Events.missing=0;
+        Events.missing=Events.interrupted=0;
         Events.last=null;
         Audio.started=null;
+        Context context=RuntimeEnvironment.getApplication();
+        versionCode=context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionCode;
+        pending=marker(versionCode);
+        assertFalse(pending.exists());
         for(int i:indices)tracks.add(new Track(new JSONObject().put("id","content://queue.fixture/"+i)
                 .put("title","Track "+i).put("duration",30000)));
-        start();
-        Field random=Deck.class.getDeclaredField("random");
-        random.setAccessible(true);
-        ((Random)random.get(deck)).setSeed(8910L);
+    }
+    private File marker(int code){
+        return new File(RuntimeEnvironment.getApplication().getNoBackupFilesDir(),"chili-jni-"+code+".pending");
     }
     private void start()throws Exception{
         service=Robolectric.buildService(Deck.class).create();
@@ -92,6 +100,9 @@ public class QueueFallbackTest {
         field.setAccessible(true);
         bridge=(RustBridge)field.get(deck);
         until(()->deck.restored);
+        Field random=Deck.class.getDeclaredField("random");
+        random.setAccessible(true);
+        ((Random)random.get(deck)).setSeed(8910L);
     }
     @After public void stop(){if(service!=null)service.destroy();service=null;}
     private void until(BooleanSupplier condition)throws Exception{
@@ -100,7 +111,12 @@ public class QueueFallbackTest {
             if(condition.getAsBoolean())return;
             Thread.sleep(10);
         }
-        fail("playing="+deck.playing()+", bridge="+bridge.enabled()+", failures="+Events.missing+", event="+Events.last);
+        fail("playing="+deck.playing()+", bridge="+bridge.enabled()+", failures="+Events.missing
+                +", interrupted="+Events.interrupted+", marker="+pending.exists()+", event="+Events.last);
+    }
+    private void missingLibrary(int attempt)throws Exception{
+        until(()->!bridge.enabled()&&Events.missing==attempt&&!pending.exists());
+        assertEquals(0,Events.interrupted);
     }
     private void playing(int index)throws Exception{
         until(deck::playing);
@@ -119,9 +135,10 @@ public class QueueFallbackTest {
     }
 
     @Test public void javaStillPlaysInOrderAndChangesModes()throws Exception{
+        start();
         deck.mode=0;
         deck.replace(tracks,1);
-        until(()->!bridge.enabled()&&Events.missing==1);
+        missingLibrary(1);
         playing(1);
         deck.step(1,true);playing(2);
         deck.step(-1,false);playing(1);
@@ -133,9 +150,10 @@ public class QueueFallbackTest {
     }
 
     @Test public void shuffledReplacementBoundaryAndPromotionSurviveRestart()throws Exception{
+        start();
         deck.mode=0;
         deck.replace(tracks.subList(0,2),0);
-        until(()->!bridge.enabled()&&Events.missing==1);
+        missingLibrary(1);
         playing(0);
         deck.shuffle(tracks);
         shuffledRound(-1);playing(deck.order.get(0));
@@ -153,7 +171,7 @@ public class QueueFallbackTest {
         deck.seek(2345);deck.pauseTrack();
         List<Integer> saved=new ArrayList<>(deck.order),history=new ArrayList<>(deck.history);
         stop();start();
-        until(()->!bridge.enabled()&&Events.missing==2);
+        missingLibrary(2);
         assertFalse(deck.playing());
         assertEquals(2345,deck.position());
         assertEquals(next,deck.index);
@@ -163,5 +181,45 @@ public class QueueFallbackTest {
         deck.step(1,false);playing(promoted);
         assertTrue(deck.explicitNext.isEmpty());
         deck.step(-1,false);playing(next);
+    }
+
+    @Test public void interruptedJniSkipsLoadingAndKeepsJavaCheckpointAcrossRestarts()throws Exception{
+        // Seed the no-backup directory before constructing Deck, including when versionCode is 0.
+        assertTrue(pending.createNewFile());
+        start();
+        deck.mode=0;
+        deck.replace(tracks,1);
+        until(()->!bridge.enabled()&&Events.interrupted==1);
+        assertEquals(0,Events.missing);
+        playing(1);
+        deck.step(1,true);playing(2);
+        deck.insert(tracks.get(5));
+        deck.seek(4321);deck.pauseTrack();
+        List<Integer> saved=new ArrayList<>(deck.order);
+        stop();
+        assertTrue(pending.isFile());
+        start();
+        until(()->!bridge.enabled()&&Events.interrupted==2);
+        assertFalse(deck.playing());
+        assertEquals(4321,deck.position());
+        assertEquals(2,deck.index);
+        assertEquals(saved,deck.order);
+        assertEquals(5,deck.nextIndex());
+        deck.step(1,false);playing(5);
+        assertEquals(0,Events.missing);
+        assertTrue(pending.isFile());
+        assertEquals(0L,pending.length());
+    }
+
+    @Test public void differentVersionMarkerAllowsLoadAndMissingLibraryLeavesNoMarker()throws Exception{
+        assertTrue(marker(versionCode>0?versionCode-1:1).createNewFile());
+        start();
+        deck.mode=0;
+        deck.replace(tracks,0);
+        missingLibrary(1);
+        playing(0);
+        deck.step(1,false);playing(1);
+        stop();
+        assertFalse(pending.exists());
     }
 }

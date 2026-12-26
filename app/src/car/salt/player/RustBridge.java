@@ -1,5 +1,7 @@
 package car.salt.player;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -9,6 +11,10 @@ import java.util.concurrent.TimeUnit;
 /** Read-only queue diagnostics. Neither the worker nor native code owns playback. */
 final class RustBridge {
     interface Reporter { void log(String message); }
+    interface Marker { File file() throws Exception; }
+    // Service recreation may overlap a previous worker finishing its last call.
+    private static final Object NATIVE_LOCK = new Object();
+    private static final int PROTOCOL = 3;
 
     static native int protocolVersion();
     static native int[] preview(int size, int index, int mode, boolean hasPending,
@@ -76,12 +82,19 @@ final class RustBridge {
             1, 1, 10, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(1),
             new ThreadPoolExecutor.DiscardOldestPolicy());
     private final Reporter reporter;
+    private final Marker marker;
+    private File pending;
     private volatile boolean disabled;
     private boolean loaded, confirmed;
     private int confirmedOps;
 
     RustBridge(Reporter reporter) {
+        this(reporter,null);
+    }
+
+    RustBridge(Reporter reporter, Marker marker) {
         this.reporter = reporter;
+        this.marker = marker;
         worker.allowCoreThreadTimeOut(true);
     }
 
@@ -93,24 +106,46 @@ final class RustBridge {
         compare(index,mode,pending,revisionHash,order,cursor,manual,natural,null,null);
     }
 
-    void compare(int index, int mode, boolean pending, int revisionHash, int[] order,
+    void compare(int index, int mode, boolean pendingFlag, int revisionHash, int[] order,
                  int cursor, int manual, int natural, Step step, int[] after) {
         if (disabled) return;
         worker.execute(() -> {
             if (disabled) return;
             try {
-                if (!loaded) {
-                    System.loadLibrary("chili_core");
-                    int protocol = protocolVersion();
-                    if (protocol != 3) {
-                        disable("Rust 队列对照协议不匹配，版本=" + protocol);
+                int protocol=PROTOCOL;
+                int[] expected = {cursor, manual, natural};
+                int[] actual=null, replay=null;
+                synchronized (NATIVE_LOCK) {
+                    if (disabled) return;
+                    if (marker!=null && pending==null) pending=marker.file();
+                    if (marker!=null && pending==null) throw new IOException("Missing JNI marker");
+                    if (pending!=null && !pending.createNewFile()) {
+                        disable("上次 JNI 调用未完成，本版本停用 Rust 队列对照，继续使用 Java");
                         return;
                     }
-                    loaded = true;
+                    // A process exit cannot run finally. Keep only this narrow window marked.
+                    // A caught load error or mismatch must not disable the next service.
+                    try {
+                        if (!loaded) {
+                            System.loadLibrary("chili_core");
+                            protocol=protocolVersion();
+                            loaded=protocol==PROTOCOL;
+                        }
+                        if (loaded && !disabled) {
+                            actual=preview(order.length,index,mode,pendingFlag,revisionHash,order);
+                            if (step!=null && after!=null && !disabled && Arrays.equals(expected,actual))
+                                replay=step.replay();
+                        }
+                    } finally {
+                        if (pending!=null && !pending.delete())
+                            disable("JNI 标记清理失败，停用 Rust 队列对照");
+                    }
                 }
-                int[] actual = preview(order.length, index, mode, pending, revisionHash, order);
                 if (disabled) return;
-                int[] expected = {cursor, manual, natural};
+                if (!loaded) {
+                    disable("Rust 队列对照协议不匹配，版本=" + protocol);
+                    return;
+                }
                 if (!Arrays.equals(expected, actual)) {
                     disable("Rust 队列预览不一致，已停用对照，条数=" + order.length
                             + "，模式=" + mode + "，Java=" + Arrays.toString(expected)
@@ -122,8 +157,6 @@ final class RustBridge {
                     reporter.log("Rust 队列预览一致，条数=" + order.length);
                 }
                 if (step != null && after != null && !disabled) {
-                    int[] replay = step.replay();
-                    if (disabled) return;
                     String name=NAMES[step.op];
                     if (!Arrays.equals(replay,after)) {
                         int at=0;
@@ -137,7 +170,7 @@ final class RustBridge {
                         reporter.log("Rust 队列变更一致，操作="+name+"，条数="+order.length);
                     }
                 }
-            } catch (LinkageError | RuntimeException e) {
+            } catch (LinkageError | Exception e) {
                 disable("Rust 队列对照不可用 · " + e.getClass().getSimpleName());
             }
         });

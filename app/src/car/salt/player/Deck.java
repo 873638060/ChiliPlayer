@@ -94,7 +94,13 @@ public final class Deck extends Service {
     private final Runnable retryArtwork=()->{if(!destroyed && want)updateArtwork(current());};
     Runnable change;
     private final Random random=new Random();
-    private final RustBridge rust=new RustBridge(this::playbackEvent);
+    private final RustBridge rust=new RustBridge(this::playbackEvent,()->{
+        // Resolved lazily on the diagnostics worker, after Service attachment.
+        int version=getPackageManager().getPackageInfo(getPackageName(),0).versionCode;
+        java.io.File dir=getNoBackupFilesDir();
+        if(dir==null)throw new java.io.IOException("No private directory");
+        return new java.io.File(dir,"chili-jni-"+version+".pending");
+    });
     private String observedRevision;
     private int[] observedOrder;
     private int observedIndex,observedMode;
