@@ -2,7 +2,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use jni_sys::{jboolean, jclass, jint, jintArray, JNIEnv, JNI_FALSE};
-use std::{panic::catch_unwind, ptr};
+use std::{
+    ops::RangeInclusive,
+    panic::{catch_unwind, UnwindSafe},
+    ptr,
+};
 
 // Limit diagnostics on pathological snapshots. Java playback remains independent.
 const MAX_ENTRIES: jint = 1_000_000;
@@ -12,7 +16,7 @@ pub extern "system" fn Java_car_salt_player_RustBridge_protocolVersion(
     _: *mut JNIEnv,
     _: jclass,
 ) -> jint {
-    1
+    2
 }
 
 /// Returns [cursor, manual next, natural next], or null on invalid input.
@@ -32,19 +36,76 @@ pub unsafe extern "system" fn Java_car_salt_player_RustBridge_preview(
     revision_hash: jint,
     order: jintArray,
 ) -> jintArray {
-    if order.is_null() || !(0..=MAX_ENTRIES).contains(&size) || index < 0 {
+    if !(0..=MAX_ENTRIES).contains(&size) || index < 0 {
         return ptr::null_mut();
     }
-    catch_unwind(|| {
+    // SAFETY: this native method receives its arguments directly from the JVM.
+    unsafe {
+        map_array(env, order, size..=size, |snapshot| {
+            player_core::preview(
+                snapshot.len(),
+                index as usize,
+                mode,
+                pending != JNI_FALSE,
+                revision_hash,
+                snapshot,
+            )
+            .ok()
+        })
+    }
+}
+
+/// Returns a new packed snapshot, or null for malformed or unsupported steps.
+///
+/// # Safety
+/// Invoked by the JVM with the current thread's environment and a valid local
+/// int[] reference or null. Neither is retained.
+#[no_mangle]
+pub unsafe extern "system" fn Java_car_salt_player_RustBridge_transition(
+    env: *mut JNIEnv,
+    _: jclass,
+    op: jint,
+    argument: jint,
+    revision_hash: jint,
+    before: jintArray,
+) -> jintArray {
+    let lengths = 5..=player_core::MAX_TRANSITION_WORDS as jint;
+    // SAFETY: this native method receives its arguments directly from the JVM.
+    unsafe {
+        map_array(env, before, lengths, |snapshot| {
+            player_core::transition(op, argument, revision_hash, snapshot)
+        })
+    }
+}
+
+/// # Safety
+/// The caller must supply a thread-local JNI environment and a valid int[]
+/// reference, or null. Copy the input before running any queue logic.
+unsafe fn map_array<T: AsRef<[jint]>>(
+    env: *mut JNIEnv,
+    input: jintArray,
+    lengths: RangeInclusive<jint>,
+    run: impl FnOnce(&[jint]) -> Option<T> + UnwindSafe,
+) -> jintArray {
+    if env.is_null() || input.is_null() {
+        return ptr::null_mut();
+    }
+    catch_unwind(move || {
         // SAFETY: the JVM provides a valid JNI function table for this call.
-        let jni = unsafe { &**env };
+        let jni = unsafe { (*env).as_ref()? };
         let exception = jni.ExceptionCheck?;
         let len = jni.GetArrayLength?;
         let read = jni.GetIntArrayRegion?;
         let create = jni.NewIntArray?;
         let write = jni.SetIntArrayRegion?;
-        // SAFETY: order is non-null. Check the actual length before copying.
-        if unsafe { len(env, order) } != size {
+        // SAFETY: input is a non-null array. Bound allocation before copying.
+        let size = unsafe {
+            if exception(env) != JNI_FALSE {
+                return None;
+            }
+            len(env, input)
+        };
+        if unsafe { exception(env) } != JNI_FALSE || !lengths.contains(&size) {
             return None;
         }
         let mut snapshot = Vec::<i32>::new();
@@ -53,26 +114,19 @@ pub unsafe extern "system" fn Java_car_salt_player_RustBridge_preview(
         if size != 0 {
             // SAFETY: the vector contains exactly size initialized elements.
             unsafe {
-                read(env, order, 0, size, snapshot.as_mut_ptr());
+                read(env, input, 0, size, snapshot.as_mut_ptr());
                 if exception(env) != JNI_FALSE {
                     return None;
                 }
             }
         }
-        let result = player_core::preview(
-            snapshot.len(),
-            index as usize,
-            mode,
-            pending != JNI_FALSE,
-            revision_hash,
-            &snapshot,
-        )
-        .ok()?;
-        let count = result.len() as jint;
+        let result = run(&snapshot)?;
+        let result = result.as_ref();
+        let count = jint::try_from(result.len()).ok()?;
         // SAFETY: the result stays live for the duration of the copy.
         unsafe {
             let output = create(env, count);
-            if output.is_null() {
+            if output.is_null() || exception(env) != JNI_FALSE {
                 return None;
             }
             write(env, output, 0, count, result.as_ptr());

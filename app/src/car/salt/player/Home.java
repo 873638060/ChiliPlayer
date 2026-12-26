@@ -183,7 +183,7 @@ public final class Home extends Activity {
             CatalogStore.Snapshot snapshot=CatalogStore.load(this);final String warning=problem;
             ui(()->{resetSongOrder();local.addAll(loaded);remote.addAll(snapshot.songs);catalogLoaded=snapshot.found||!snapshot.error.isEmpty();catalogComplete=snapshot.complete;
                 serverNote=!snapshot.error.isEmpty()?snapshot.error:snapshot.found&&!snapshot.complete?"曲库尚未读取完整，点击补全继续读取":"";
-                libraryProblem=warning;libraryReady=true;if(warning.isEmpty())repairLegacyTitles(loaded);Journal.event(this,"恢复本地曲库 "+local.size()+" 首");render();});
+                libraryProblem=warning;libraryReady=true;if(warning.isEmpty())repairLegacyTitles(loaded);Journal.event(this,"恢复本地曲库 "+local.size()+" 首");render();releaseUnusedFolderGrants();});
         });
         if(b!=null){page=b.getString("page","本地");category=b.getString("category","歌曲");group=b.getString("group","");query=b.getString("query","");}
         render();bound=bindService(new Intent(this,Deck.class),connection,BIND_AUTO_CREATE);
@@ -1048,8 +1048,8 @@ public final class Home extends Activity {
             return;
         }
         if(code==EXPORT_LOG){if(result==RESULT_OK&&data!=null&&data.getData()!=null)exportLog(data.getData());return;}
-        if(code==1&&result==RESULT_OK&&data!=null&&data.getData()!=null){
-        try{Uri tree=data.getData();getContentResolver().takePersistableUriPermission(tree,Intent.FLAG_GRANT_READ_URI_PERMISSION);scan(tree);}catch(Exception e){Journal.event(this,"目录授权失败 · "+e.getClass().getSimpleName());toast("无法保存文件夹读取授权");}}}
+        if(code==1&&result==RESULT_OK&&data!=null&&data.getData()!=null)scan(data.getData(),true);
+    }
     private void saveCapsule(boolean enabled){
         getSharedPreferences("deck",0).edit().putBoolean(PlaybackCapsule.ENABLED,enabled).apply();
         if(deck!=null)deck.refreshCapsule();
@@ -1060,7 +1060,53 @@ public final class Home extends Activity {
         Set<String> result=new TreeSet<>();String old=getPreferences(0).getString("tree","");
         if(!old.isEmpty())result.add(old);return result;
     }
-    void saveFolders(Set<String> dirs){getPreferences(0).edit().putStringSet("folders",new HashSet<>(dirs)).apply();}
+    private static final String REMOVED_GRANTS="removedFolderGrants";
+    private String checkedGrantRevision;
+    private Set<String> removedGrants(){
+        return new HashSet<>(getPreferences(0).getStringSet(REMOVED_GRANTS,Collections.emptySet()));
+    }
+    void saveFolders(Set<String> dirs){
+        Set<String> pending=removedGrants();
+        pending.removeAll(dirs);
+        getPreferences(0).edit().putStringSet("folders",new HashSet<>(dirs)).putStringSet(REMOVED_GRANTS,pending).apply();
+    }
+    // Only release a tree explicitly removed here. Other grants may belong to a different workflow.
+    private void releaseUnusedFolderGrants(){
+        if(closingLibrary||scanning||!libraryReady||!libraryProblem.isEmpty()||deck==null||!deck.restored
+                ||Objects.equals(checkedGrantRevision,deck.revision))return;
+        checkedGrantRevision=deck.revision;
+        Set<String> unused=removedGrants();
+        for(Iterator<String> it=unused.iterator();it.hasNext();){
+            String dir=it.next();
+            if(referencesFolder(deck.queue,dir)||referencesFolder(local,dir))it.remove();
+        }
+        if(unused.isEmpty())return;
+        io.execute(()->{
+            // Serialize release with the picker taking the same grant again.
+            synchronized(scanLock){
+                if(closingLibrary||Thread.currentThread().isInterrupted())return;
+                Set<String> pending=removedGrants();
+                unused.retainAll(pending);
+                unused.removeAll(folders());
+                if(unused.isEmpty())return;
+                try{
+                    ContentResolver resolver=getContentResolver();
+                    for(UriPermission grant:new ArrayList<>(resolver.getPersistedUriPermissions())){
+                        if(grant.isReadPermission()&&unused.contains(grant.getUri().toString())){
+                            resolver.releasePersistableUriPermission(grant.getUri(),Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            Journal.event(this,"已释放移除目录的持久读取授权");
+                        }
+                    }
+                    pending.removeAll(unused);
+                    getPreferences(0).edit().putStringSet(REMOVED_GRANTS,pending).apply();
+                }catch(RuntimeException e){Journal.event(this,"目录读取授权释放待重试 · "+e.getClass().getSimpleName());}
+            }
+        });
+    }
+    private boolean referencesFolder(List<Track> tracks,String dir){
+        for(Track track:tracks)if(belongs(track,dir))return true;
+        return false;
+    }
     void folderPage(){
         LinearLayout h=header("扫描音乐");action(h,scanning?"扫描中":"添加文件夹",()->{if(!scanning)pick();});
         ScrollView scroll=new ScrollView(this);fill(content,scroll);LinearLayout rows=col();scroll.addView(rows);
@@ -1077,8 +1123,9 @@ public final class Home extends Activity {
         return dir.equals(t.get("tree"))||t.id().startsWith(dir+"/document/");
     }
     void removeFolder(String dir){
-        if(scanning||!libraryReady)return;
-        ArrayList<Track> kept=new ArrayList<>();for(Track t:local)if(!belongs(t,dir))kept.add(t);
+        if(scanning||!libraryReady||!libraryProblem.isEmpty()||!folders().contains(dir))return;
+        ArrayList<Track> original=new ArrayList<>(local),kept=new ArrayList<>();
+        for(Track t:original)if(!belongs(t,dir))kept.add(t);
         scanning=true;
         final int token=scanSerial.incrementAndGet();
         render();
@@ -1087,9 +1134,19 @@ public final class Home extends Activity {
                 synchronized(scanLock){
                     if(staleLibraryWrite(token))return;
                     Library.save(this,"library",Track.pack(kept));
-                    Set<String> dirs=folders();dirs.remove(dir);saveFolders(dirs);
+                    Set<String> dirs=folders(),pending=removedGrants();
+                    dirs.remove(dir);
+                    Uri tree=Uri.parse(dir);
+                    if("content".equals(tree.getScheme())&&tree.getPathSegments().size()==2
+                            &&"tree".equals(tree.getPathSegments().get(0)))pending.add(dir);
+                    // Persist the removal and its deferred permission cleanup together, off the UI thread.
+                    if(!getPreferences(0).edit().putStringSet("folders",dirs).putStringSet(REMOVED_GRANTS,pending).commit()){
+                        dirs.add(dir);saveFolders(dirs);Library.save(this,"library",Track.pack(original));
+                        throw new java.io.IOException("目录列表保存失败");
+                    }
                 }
-                ui(()->{resetSongOrder();local.clear();local.addAll(kept);scanning=false;render();});
+                ui(()->{resetSongOrder();local.clear();local.addAll(kept);scanning=false;render();
+                    checkedGrantRevision=null;releaseUnusedFolderGrants();});
             }catch(Exception e){ui(()->{scanning=false;toast("目录移除失败");render();});}
         });
     }
@@ -1122,11 +1179,21 @@ public final class Home extends Activity {
             }catch(Exception e){Journal.event(this,"旧曲库标签修复待重试");}
         });
     }
-    void scan(Uri tree){
-        if(scanning||!libraryReady)return;final int scanToken=scanSerial.incrementAndGet();String dir=tree.toString();Set<String> dirs=folders();dirs.add(dir);saveFolders(dirs);
+    void scan(Uri tree){scan(tree,false);}
+    private void scan(Uri tree,boolean takeGrant){
+        if(scanning||!libraryReady)return;final int scanToken=scanSerial.incrementAndGet();String dir=tree.toString();
         ArrayList<Track> previous=new ArrayList<>(),kept=new ArrayList<>();
         for(Track t:local){if(belongs(t,dir))previous.add(t);else kept.add(t);}
         scanning=true;render();io.execute(()->{try{
+            synchronized(scanLock){
+                if(staleLibraryWrite(scanToken))return;
+                if(takeGrant)try{getContentResolver().takePersistableUriPermission(tree,Intent.FLAG_GRANT_READ_URI_PERMISSION);}
+                catch(RuntimeException e){
+                    Journal.event(this,"目录授权失败 · "+e.getClass().getSimpleName());
+                    ui(()->{scanning=false;render();toast("无法保存文件夹读取授权");});return;
+                }
+                Set<String> dirs=folders();dirs.add(dir);saveFolders(dirs);
+            }
             kept.addAll(Library.scan(this,tree,previous));synchronized(scanLock){if(staleLibraryWrite(scanToken))return;Library.save(this,"library",Track.pack(kept));}
             ui(()->{resetSongOrder();local.clear();local.addAll(kept);scanning=false;render();toast("扫描完成");});
         }catch(Exception e){if(scanToken!=scanSerial.get())return;Journal.event(this,"扫描失败 · "+e.getClass().getSimpleName());ui(()->{scanning=false;render();
@@ -1619,6 +1686,7 @@ public final class Home extends Activity {
             });
         }});}
     void changed(){
+        releaseUnusedFolderGrants();
         if(deck==null||!uiActive)return;
         Track current=deck.current();
         if(page.equals("歌词")&&current!=rendered){

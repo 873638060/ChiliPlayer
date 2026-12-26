@@ -52,7 +52,8 @@ try {
             $header = & "$bin/llvm-readelf.exe" --file-header --dyn-syms --wide $so
             if ($LASTEXITCODE -or !($header -match "Machine:\s+$($spec.Machine)\s*$") -or
                 !($header -match 'Java_car_salt_player_RustBridge_protocolVersion$') -or
-                !($header -match 'Java_car_salt_player_RustBridge_preview$')) {
+                !($header -match 'Java_car_salt_player_RustBridge_preview$') -or
+                !($header -match 'Java_car_salt_player_RustBridge_transition$')) {
                 throw "Invalid JNI library for $triple"
             }
             $dest = (New-Item -ItemType Directory -Force "$work/rust-libs/$($spec.Abi)").FullName

@@ -1,6 +1,9 @@
 package car.salt.player;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -8,6 +11,9 @@ import java.util.concurrent.TimeUnit;
 /** Runs with a desktop JVM and the actual JNI library, without an Android device. */
 public final class QueueBridgeCheck {
     private static int checks;
+    private static int transitions, rejected;
+    private static final int RESTORE = 0, SELECT = 1, NEXT = 2, AUTO = 3, PREVIOUS = 4,
+            INSERT = 5, REMOVE = 6, CLEAR = 7, CYCLE = 8;
 
     private static void check(int[] order, int cursor, int mode, boolean pending, int hash) {
         int index = order.length == 0 ? 0 : order[cursor];
@@ -28,9 +34,195 @@ public final class QueueBridgeCheck {
         checks++;
     }
 
+    private static void transition(int op, int arg, int[] before, int[] expected) {
+        int[] input = before == null ? null : before.clone();
+        int[] actual = RustBridge.transition(op, arg, 31 * transitions + rejected, input);
+        if (!Arrays.equals(before, input) || !Arrays.equals(expected, actual)) {
+            throw new AssertionError("transition " + transitions + "/" + rejected
+                    + " op=" + op + " arg=" + arg + " before=" + Arrays.toString(before)
+                    + " expected=" + Arrays.toString(expected) + " actual=" + Arrays.toString(actual));
+        }
+        if (expected == null) rejected++;
+        else transitions++;
+    }
+
+    // Model Deck using stable track identities. Only serialization derives source indices,
+    // so insertion/removal tests do not copy the native index-shifting algorithm.
+    private static final class Model {
+        final List<Object> source = new ArrayList<>(), order = new ArrayList<>();
+        final List<Object> pending = new ArrayList<>(), history = new ArrayList<>();
+        Object current;
+        int mode;
+
+        Model(int size, int mode, Random random) {
+            this.mode = mode;
+            for (int i = 0; i < size; i++) source.add(new Object());
+            order.addAll(source);
+            if (mode == 1) Collections.shuffle(order, random);
+            current = size == 0 ? null : order.get(0);
+        }
+
+        int[] snapshot() {
+            int[] state = new int[5 + order.size() + pending.size() + history.size()];
+            state[0] = current == null ? 0 : source.indexOf(current);
+            state[1] = mode;
+            state[2] = source.size();
+            state[3] = pending.size();
+            state[4] = history.size();
+            int i = 5;
+            for (List<Object> list : Arrays.asList(order, pending, history))
+                for (Object song : list) state[i++] = source.indexOf(song);
+            return state;
+        }
+
+        void placePending() {
+            pending.remove(current);
+            order.removeAll(pending);
+            order.addAll(order.indexOf(current) + 1, pending);
+        }
+
+        void step(int op, int arg) {
+            int[] before = snapshot();
+            int pos = order.indexOf(current);
+            if (op == SELECT || op == NEXT || op == AUTO) {
+                Object target = op == SELECT ? source.get(arg) : order.get((pos + 1) % order.size());
+                if (op == AUTO && mode == 2 && pending.isEmpty()) target = current;
+                if (target != current) {
+                    history.add(current);
+                    if (history.size() > 256) history.remove(0);
+                }
+                current = target;
+                placePending();
+            } else if (op == PREVIOUS) {
+                Object target = history.isEmpty() ? order.get((pos + order.size() - 1) % order.size())
+                        : history.remove(history.size() - 1);
+                if (mode == 1 && target != current && order.indexOf(target) != pos - 1) {
+                    order.remove(target);
+                    order.add(order.indexOf(current), target);
+                }
+                current = target;
+                placePending();
+            } else if (op == INSERT) {
+                Object song = arg < 0 ? new Object() : source.get(arg);
+                if (arg < 0) source.add(source.indexOf(current) + 1, song);
+                else order.remove(song);
+                order.add(pos + 1, song);
+                if (current == null) current = song;
+                else {
+                    pending.remove(song);
+                    pending.add(0, song);
+                }
+            } else if (op == REMOVE) {
+                Object song = source.remove(arg);
+                order.remove(song);
+                pending.remove(song);
+                history.removeIf(item -> item == song);
+                if (song == current) {
+                    current = order.isEmpty() ? null : order.get(pos % order.size());
+                    pending.remove(current);
+                }
+            } else if (op == CLEAR) {
+                source.clear();
+                order.clear();
+                history.clear();
+                pending.clear();
+                current = null;
+            } else if (op == CYCLE) {
+                mode = (mode + 1) % 3;
+                if (mode == 0) {
+                    order.clear();
+                    order.addAll(source);
+                    placePending();
+                }
+            } else if (op != RESTORE) throw new AssertionError(op);
+            transition(op, arg, before, snapshot());
+        }
+    }
+
+    private static void checkTransitions() {
+        Random random = new Random(42089);
+        Model q = new Model(7, 2, random);
+        q.step(SELECT, 4);
+        q.step(INSERT, 6);
+        q.step(REMOVE, 1);
+        q.step(RESTORE, 0);
+        q.step(AUTO, 0); // A pending track overrides repeat-one.
+        q.step(AUTO, 0);
+        q.step(PREVIOUS, 0);
+        q.step(INSERT, -1);
+        q.step(REMOVE, 3); // Remove current while a new insertion is pending.
+        q.step(CYCLE, 0);
+        for (int i = 0; i < 260; i++) q.step(NEXT, 0);
+        for (int i = 0; i < 257; i++) q.step(PREVIOUS, 0);
+        q.step(CLEAR, 0);
+        q.step(INSERT, -1);
+        q.step(REMOVE, 0);
+
+        for (int round = 0; round < 48; round++) {
+            q = new Model(1 + random.nextInt(32), round % 3, random);
+            for (int i = 0; i < 100; i++) {
+                int n = q.order.size(), pos = q.order.indexOf(q.current);
+                int op = n == 0 ? INSERT : random.nextInt(9);
+                if (op == CLEAR && i < 95) op = SELECT;
+                if (op == CYCLE && q.mode == 0) op = PREVIOUS;
+                if ((op == NEXT || op == AUTO) && q.mode == 1 && pos == n - 1 && n > 1)
+                    op = PREVIOUS; // Java generates a fresh shuffle here.
+                int arg = n == 0 ? -1 : random.nextInt(n);
+                if (op == INSERT && n > 0 && q.order.indexOf(q.source.get(arg)) <= pos) arg = -1;
+                q.step(op, arg);
+            }
+        }
+
+        int[] full = new int[5 + 8192];
+        full[2] = 8192;
+        for (int i = 0; i < full[2]; i++) full[5 + i] = i;
+        transition(RESTORE, 0, full, full);
+        transition(INSERT, -1, full, null);
+        int[] longHistory = new int[6 + 257];
+        longHistory[2] = 1;
+        longHistory[4] = 257;
+        for (int[] invalid : new int[][]{null, {}, {1,0,0,0,0}, {0,3,0,0,0},
+                {0,0,Integer.MAX_VALUE,0,0}, {0,0,1,-1,0}, {0,0,2,0,0,0}, {0,0,1,0,0,0,1},
+                {0,0,2,0,0,0,0}, {1,0,2,1,0,0,1,1}, {0,0,3,2,0,0,1,2,1,1},
+                {0,0,1,0,1,0,-1}, {0,0,1,0,1,0,1}, longHistory})
+            transition(RESTORE, 0, invalid, null);
+        for (int op : new int[]{NEXT, AUTO, PREVIOUS, CYCLE, 9})
+            transition(op, 0, new int[5], null);
+        int[] end = {1,1,2,0,0,0,1};
+        for (int op : new int[]{NEXT, AUTO, INSERT}) transition(op, 0, end, null);
+        for (int op : new int[]{SELECT, REMOVE, INSERT}) transition(op, 2, end, null);
+    }
+
+    private static void checkStepWorker() throws Exception {
+        for (java.util.List<Integer> legacy : Arrays.asList(Arrays.asList(0),Arrays.asList(1,1))) {
+            if (RustBridge.snapshot(0,0,Arrays.asList(0,1,2),legacy,Arrays.asList(1,1))!=null)
+                throw new AssertionError("invalid legacy pending must skip replay");
+        }
+        LinkedBlockingQueue<String> reports = new LinkedBlockingQueue<>();
+        RustBridge bridge = new RustBridge(reports::add);
+        try {
+            int[] order = {0,1};
+            RustBridge.Step step = new RustBridge.Step(RustBridge.NEXT,0,9,
+                    new int[]{0,0,2,0,0,0,1});
+            int[] expected = RustBridge.snapshot(1,0,Arrays.asList(0,1),
+                    java.util.Collections.emptyList(),Arrays.asList(0));
+            bridge.compare(1,0,false,9,order,1,0,0,step,expected);
+            if (reports.poll(5,TimeUnit.SECONDS)==null || reports.poll(5,TimeUnit.SECONDS)==null
+                    || !bridge.enabled()) throw new AssertionError("worker did not replay next");
+            // Preview still matches, only the expected playback history is wrong.
+            int[] bad = expected.clone();
+            bad[bad.length-1]=1;
+            bridge.compare(1,0,false,9,order,1,0,0,step,bad);
+            if (reports.poll(5,TimeUnit.SECONDS)==null || bridge.enabled())
+                throw new AssertionError("history mismatch must disable diagnostics");
+        } finally {
+            bridge.close();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         System.loadLibrary("chili_core");
-        if (RustBridge.protocolVersion() != 1) throw new AssertionError("protocol");
+        if (RustBridge.protocolVersion() != 2) throw new AssertionError("protocol");
         check(new int[0], -1, 0, false, 0);
         Random random = new Random(87363);
         for (int size : new int[]{1, 2, 7, 17, 256, 2084, 2085}) {
@@ -58,6 +250,8 @@ public final class QueueBridgeCheck {
                 || RustBridge.preview(1, 1, 0, false, 0, new int[]{0}) != null) {
             throw new AssertionError("invalid snapshot accepted");
         }
+        checkTransitions();
+        checkStepWorker();
         LinkedBlockingQueue<String> reports = new LinkedBlockingQueue<>();
         RustBridge bridge = new RustBridge(reports::add);
         try {
@@ -70,6 +264,7 @@ public final class QueueBridgeCheck {
         } finally {
             bridge.close();
         }
-        System.out.println("OK: " + checks + " queue previews, invalid inputs and worker fallback");
+        System.out.println("OK: " + checks + " queue previews, " + transitions + " transitions, "
+                + rejected + " rejected transitions, invalid previews and worker fallback");
     }
 }

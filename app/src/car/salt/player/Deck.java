@@ -264,9 +264,11 @@ public final class Deck extends Service {
     }
     void cycleMode(){
         if(!restored)return;
+        // A freshly shuffled order depends on Java's live random generator.
+        RustBridge.Step step=mode==0?null:beforeEdit(RustBridge.CYCLE,0);
         mode=(mode+1)%3;
         if(mode!=2)resetOrder(mode==1,index);
-        mark=position();saveList();state();
+        mark=position();saveList();afterEdit(step);state();
     }
     void shuffle(List<Track> tracks){
         if(!restored||tracks.isEmpty())return;
@@ -285,11 +287,14 @@ public final class Deck extends Service {
     }
     void insert(Track t){
         if(!restored)return;
-        int pos=cursor(),at=-1;
+        int pos=cursor(),at=-1,from=-1;
         String key=t.mediaKey();
         for(int i=pos+1;i<order.size();i++){
-            if(queue.get(order.get(i)).mediaKey().equals(key)){at=order.remove(i);break;}
+            if(queue.get(order.get(i)).mediaKey().equals(key)){from=i;at=order.get(i);break;}
         }
+        // Match media on the host. Only the matched source index crosses JNI.
+        RustBridge.Step step=beforeEdit(RustBridge.INSERT,at);
+        if(from>=0)order.remove(from);
         if(at<0){
             at=index+1;
             if(queue.isEmpty())at=0;
@@ -299,18 +304,20 @@ public final class Deck extends Service {
         }
         order.add(pos+1,at);
         if(pos>=0){explicitNext.removeFirstOccurrence(at);explicitNext.addFirst(at);}
-        mark=position();saveList();state();
+        mark=position();saveList();afterEdit(step);state();
     }
     private void stopQueue(){
         release();mark=0;want=false;abandonFocus();stopForeground(true);notificationShown=false;
     }
     void clearQueue(){
         if(!restored)return;
+        RustBridge.Step step=beforeEdit(RustBridge.CLEAR,0);
         stopQueue();queue.clear();order.clear();explicitNext.clear();history.clear();index=0;
-        saveList();state();
+        saveList();afterEdit(step);state();
     }
     void remove(int n){
         if(!restored||n<0||n>=queue.size())return;
+        RustBridge.Step step=beforeEdit(RustBridge.REMOVE,n);
         int pos=cursor();mark=position();
         queue.remove(n);order.remove(Integer.valueOf(n));
         for(int i=0;i<order.size();i++)if(order.get(i)>n)order.set(i,order.get(i)-1);
@@ -319,18 +326,20 @@ public final class Deck extends Service {
             stopQueue();index=order.isEmpty()?0:order.get(pos%order.size());
             explicitNext.removeFirstOccurrence(index);
         }else if(n<index)index--;
-        saveList();state();
+        saveList();afterEdit(step);state();
     }
-    void select(int n){select(n,"手动选曲");}
-    private void select(int n,String trigger){
+    void select(int n){select(n,"手动选曲",RustBridge.SELECT);}
+    private void select(int n,String trigger,int op){
         if(!restored||n<0||n>=queue.size())return;
+        RustBridge.Step step=beforeEdit(op,n);
         if(n!=index){history.addLast(index);while(history.size()>256)history.removeFirst();}
-        activate(n,trigger);
+        activate(n,trigger,step);
     }
-    private void activate(int n,String trigger){
+    private void activate(int n,String trigger,RustBridge.Step step){
         release();index=n;mark=0;
         explicitNext.removeFirstOccurrence(n);
         if(!explicitNext.isEmpty()){placePending();saveList();}else saveMark();
+        afterEdit(step);
         resumeTrack(trigger);
     }
     int nextIndex(){return nextIndex(cursor(),false);}
@@ -342,32 +351,45 @@ public final class Deck extends Service {
         if(mode==1&&pos>0)return order.get(new Random(revision.hashCode()).nextInt(pos));
         return order.get(0);
     }
-    // Observe completed changes only. A progress update never copies the queue.
-    private void compareQueue(){
+    private RustBridge.Step beforeEdit(int op,int arg){
+        if(!rust.enabled()||destroyed||order.size()!=queue.size())return null;
+        if(op==RustBridge.INSERT&&arg<0&&order.size()>=RustBridge.MAX_EDIT_SIZE)return null;
+        int[] before=RustBridge.snapshot(index,mode,order,explicitNext,history);
+        return before==null?null:new RustBridge.Step(op,arg,revision.hashCode(),before);
+    }
+    private void afterEdit(RustBridge.Step step){
+        if(step!=null)compareQueue(step);
+    }
+    // A progress update never copies the queue. Restore checks the normalized
+    // state after Java has read and reconciled its two persisted records.
+    private void compareQueue(RustBridge.Step step){
         if(!restored||destroyed||!rust.enabled()||order.size()!=queue.size()||order.size()>1_000_000)return;
+        if(step==null&&observedOrder==null&&!order.isEmpty())step=beforeEdit(RustBridge.RESTORE,0);
         boolean pending=!explicitNext.isEmpty();
         if(observedOrder==null||observedOrder.length!=order.size()||!revision.equals(observedRevision)){
             int[] copy=new int[order.size()];
             for(int i=0;i<copy.length;i++)copy[i]=order.get(i);
             observedOrder=copy;
             observedRevision=revision;
-        }else if(index==observedIndex&&mode==observedMode&&pending==observedPending)return;
+        }else if(step==null&&index==observedIndex&&mode==observedMode&&pending==observedPending)return;
         observedIndex=index;
         observedMode=mode;
         observedPending=pending;
         int pos=order.indexOf(index);
         rust.compare(index,mode,pending,revision.hashCode(),observedOrder,
-                pos,nextIndex(pos,false),nextIndex(pos,true));
+                pos,nextIndex(pos,false),nextIndex(pos,true),step,
+                step==null?null:RustBridge.snapshot(index,mode,order,explicitNext,history));
     }
     void step(int delta,boolean finished){
         if(!restored||queue.isEmpty())return;
         int pos=cursor();
         if(delta<0){
+            RustBridge.Step step=beforeEdit(RustBridge.PREVIOUS,0);
             int previous=history.isEmpty()?order.get((pos+order.size()-1)%order.size()):history.removeLast();
             if(mode==1&&previous!=index&&order.indexOf(previous)!=pos-1){
                 order.remove(Integer.valueOf(previous));order.add(order.indexOf(index),previous);saveList();
             }
-            activate(previous,"手动切歌");return;
+            activate(previous,"手动切歌",step);return;
         }
         int next=nextIndex(pos,finished);
         if(mode==1&&pos==order.size()-1&&order.size()>1){
@@ -375,7 +397,7 @@ public final class Deck extends Service {
             history.addLast(index);while(history.size()>256)history.removeFirst();
             release();index=next;mark=0;saveList();resumeTrack(finished?"自动续播":"手动切歌");return;
         }
-        select(next,finished?"自动续播":"手动切歌");
+        select(next,finished?"自动续播":"手动切歌",finished?RustBridge.AUTO:RustBridge.NEXT);
     }
     void toggle(){if(want)pauseTrack();else resumeTrack();}
     void pauseTrack(){
@@ -786,7 +808,7 @@ public final class Deck extends Service {
     }
     void state(){
         scheduleCheckpoint();
-        compareQueue();
+        compareQueue(null);
         Track t=current();
         long actions=PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_SKIP_TO_NEXT|PlaybackState.ACTION_SKIP_TO_PREVIOUS|PlaybackState.ACTION_SEEK_TO;
         int s=t==null?PlaybackState.STATE_STOPPED:playing()?PlaybackState.STATE_PLAYING:want&&!focusPaused?PlaybackState.STATE_BUFFERING:PlaybackState.STATE_PAUSED;

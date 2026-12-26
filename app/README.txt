@@ -1,4 +1,12 @@
-轻椒音乐 / ChiliPlayer 0.8.8（41）开发中
+轻椒音乐 / ChiliPlayer 0.8.9（42）开发中
+新增已移除目录的持久读取授权清理。曲库和播放队列仍在引用时保留读取权限。
+Rust JNI 协议 2 对照队列操作前后状态，Java 继续负责播放和写入存档。验证方法和边界见 rust/README.md。
+开发包 dist/ChiliPlayer-0.8.9.apk 共 1,632,322 字节，SHA256 为 5d7e81727fbf5f690d948081fcfdac99578016505077c7539102d6de9d8aef41。原签名、ZIP 对齐及 14 个原生库已核验，未发布新版 Release。
+本地 build/review-0.8.9/ 保留 15 项 Rust 测试、6,301 组 JNI 预览、5,331 组单步变更、26 组输入拒绝及 194 项 Android 离线回归记录。
+
+Android 17 ARM64 手机从 0.8.8 覆盖升级。两首 FLAC 短时实播，9 类队列操作记录对照一致，目录授权立即释放和延后释放均通过。详见本地 build/review-0.8.9/device/实机测试报告.md。未验证 Android 6 ARM32 车机、长时间播放或听感。
+
+0.8.8（41）开发记录
 Rust 队列对照的工具链、验证方式和后续迁移条件见 rust/README.md。
 开发包 dist/ChiliPlayer-0.8.8.apk 共 1,607,746 字节，SHA256 为 660ccd96d8bf8c8c80112cb1cea6d4cb3503c14c8e20c5d02bb958378308384e。
 11 项 Rust 测试、6,301 组桌面 JNI 对照和 178 项 Android 离线回归通过。已核验原签名、ZIP 对齐与 14 个原生库。证据在本地 build/review-0.8.8/。未发布新版 Release。
