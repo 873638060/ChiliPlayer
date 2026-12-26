@@ -2,8 +2,10 @@
 //! Only the cursor is a position in that order. Android owns the tracks.
 #![forbid(unsafe_code)]
 
+mod completion;
 mod queue;
 mod transition;
+pub use completion::completion_action;
 pub use queue::{Insertion, Queue, Snapshot};
 pub use transition::{reorder, transition, MAX_TRANSITION_WORDS};
 

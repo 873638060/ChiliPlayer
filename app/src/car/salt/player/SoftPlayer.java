@@ -22,6 +22,7 @@ final class SoftPlayer {
     private volatile int stream;
     private volatile int pendingSeek=-1;
     private final AtomicInteger seekTicket=new AtomicInteger();
+    private final AtomicInteger playTicket=new AtomicInteger();
     private boolean notified,started,errored,logged;
     long requestAt;
     private long initMs,routeMs,openMs,streamMs;
@@ -39,11 +40,19 @@ final class SoftPlayer {
     private final BASS.DSPPROC counter=(handle,channel,buffer,length,user)->{
         if(length>0&&blocks.incrementAndGet()==1)firstBlockAt=SystemClock.elapsedRealtime();
     };
-    private final BASS.SYNCPROC ended=(handle,channel,data,user)->main.post(()->{
-        if(released||errored)return;
+    private final BASS.SYNCPROC ended=(handle,channel,data,user)->{
+        // A seek or pause may overtake this callback in the main queue.
+        int seek=seekTicket.get(), play=playTicket.get();
+        main.post(()->{
+            if(seek!=seekTicket.get()||play!=playTicket.get()||pendingSeek>=0)return;
+            deliverEnd();
+        });
+    };
+    private void deliverEnd(){
+        if(released||errored||!started)return;
         if(network!=null&&network.failed()){error("网络音频数据读取中断",-1);return;}
         started=false;unlock();if(complete!=null)complete.run(this);
-    });
+    }
     SoftPlayer(Context context){this.context=context.getApplicationContext();}
     private static synchronized void init(Context c){
         if(initialized)return;
@@ -166,9 +175,41 @@ final class SoftPlayer {
             catch(Exception ex){main.post(()->error("软解初始化失败 · "+ex.getClass().getSimpleName(),-1));}
         });
     }
-    void start(){if(released||!notified||errored)return;lock();applyGain();if(!BASS.BASS_ChannelPlay(stream,false)){error("PCM 播放启动失败",BASS.BASS_ErrorGetCode());return;}started=true;main.removeCallbacks(monitor);if(monitorNeeded(true,network!=null,logged))main.post(monitor);}
-    void pause(){if(released)return;started=false;main.removeCallbacks(monitor);if(stream!=0)BASS.BASS_ChannelPause(stream);unlock();}
-    void seekTo(int position){if(released||stream==0)return;final int target=Math.max(0,position),ticket=seekTicket.incrementAndGet();pendingSeek=target;sharedWorker.execute(()->{if(released||ticket!=seekTicket.get())return;boolean ok=BASS.BASS_ChannelSetPosition(stream,BASS.BASS_ChannelSeconds2Bytes(stream,target/1000.0),BASS.BASS_POS_BYTE);if(ticket==seekTicket.get())pendingSeek=-1;if(!ok)main.post(()->{if(!released)Journal.event(context,"音频定位失败；当前数据尚不可定位");});});}
+    void start(){
+        if(released||!notified||errored)return;
+        if(!started)playTicket.incrementAndGet();
+        lock();applyGain();
+        if(!BASS.BASS_ChannelPlay(stream,false)){error("PCM 播放启动失败",BASS.BASS_ErrorGetCode());return;}
+        started=true;main.removeCallbacks(monitor);
+        if(monitorNeeded(true,network!=null,logged))main.post(monitor);
+    }
+    void pause(){
+        if(released)return;
+        started=false;playTicket.incrementAndGet();main.removeCallbacks(monitor);
+        if(stream!=0)BASS.BASS_ChannelPause(stream);
+        unlock();
+    }
+    void seekTo(int position){
+        if(released||stream==0)return;
+        final int target=Math.max(0,position),ticket=seekTicket.incrementAndGet();
+        pendingSeek=target;
+        sharedWorker.execute(()->{
+            if(released||ticket!=seekTicket.get())return;
+            boolean ok=BASS.BASS_ChannelSetPosition(stream,BASS.BASS_ChannelSeconds2Bytes(stream,target/1000.0),BASS.BASS_POS_BYTE);
+            main.post(()->{
+                if(released||errored||ticket!=seekTicket.get())return;
+                // END may have arrived while the worker was seeking. Resolve it from the
+                // channel after positioning, before accepting events for the new position.
+                seekTicket.incrementAndGet();
+                pendingSeek=-1;
+                if(!ok)Journal.event(context,"音频定位失败；当前数据尚不可定位");
+                if(!started||BASS.BASS_ChannelIsActive(stream)!=BASS.BASS_ACTIVE_STOPPED)return;
+                int duration=getDuration();
+                if(ok&&target<duration&&getCurrentPosition()<duration)start();
+                else deliverEnd();
+            });
+        });
+    }
     boolean isPlaying(){return !released&&started&&BASS.BASS_ChannelIsActive(stream)==BASS.BASS_ACTIVE_PLAYING;}
     int getCurrentPosition(){return pendingSeek>=0?pendingSeek:millis(BASS.BASS_ChannelGetPosition(stream,BASS.BASS_POS_BYTE));}
     int getDuration(){return millis(BASS.BASS_ChannelGetLength(stream,BASS.BASS_POS_BYTE));}

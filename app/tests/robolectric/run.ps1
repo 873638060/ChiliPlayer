@@ -73,7 +73,7 @@ Write-TestProperties "$meta/test_config.properties" @(
     "android_resource_apk=$apk", "android_merged_manifest=$project/app/AndroidManifest.xml",
     "android_custom_package=car.salt.player", "android_merged_assets=$project/app/assets")
 
-$tests = @('FolderGrantTest','QueueRestoreTest','QueueFallbackTest')
+$tests = @('FolderGrantTest','QueueRestoreTest','QueueFallbackTest','PlaybackInterruptionTest','SoftPlayerEndTest')
 $sources = @($tests | ForEach-Object { "$PSScriptRoot/$_.java" })
 $names = @($tests | ForEach-Object { "car.salt.player.$_" })
 $cp = (@($production,$classes) + $deps) -join ';'

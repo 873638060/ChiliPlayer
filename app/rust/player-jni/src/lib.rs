@@ -16,7 +16,20 @@ pub extern "system" fn Java_car_salt_player_RustBridge_protocolVersion(
     _: *mut JNIEnv,
     _: jclass,
 ) -> jint {
-    3
+    4
+}
+
+/// Pure scalar decision. Android retains the player and any storage probe.
+#[no_mangle]
+pub extern "system" fn Java_car_salt_player_RustBridge_completionAction(
+    _: *mut JNIEnv,
+    _: jclass,
+    flags: jint,
+    position: jint,
+    duration: jint,
+    availability: jint,
+) -> jint {
+    player_core::completion_action(flags, position, duration, availability)
 }
 
 /// Returns [cursor, manual next, natural next], or null on invalid input.

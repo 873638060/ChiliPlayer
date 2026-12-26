@@ -28,7 +28,8 @@ try {
         $jdk = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { 'C:/Program Files/Android/Android Studio/jbr' }
         $classes = (New-Item -ItemType Directory -Force "$work/bridge-check").FullName
         Invoke-Checked "$jdk/bin/javac.exe" @('-encoding','UTF-8','--release','8','-d',$classes,
-            "$root/app/src/car/salt/player/RustBridge.java","$PSScriptRoot/tests/QueueBridgeCheck.java",
+            "$root/app/src/car/salt/player/RustBridge.java","$root/app/src/car/salt/player/PlaybackEnd.java",
+            "$PSScriptRoot/tests/QueueBridgeCheck.java",
             "$PSScriptRoot/tests/QueueFaultCheck.java","$PSScriptRoot/tests/QueueExitCheck.java",
             "$PSScriptRoot/tests/QueueSoakCheck.java")
         Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueBridgeCheck')
@@ -89,6 +90,7 @@ try {
             $header = & "$bin/llvm-readelf.exe" --file-header --dyn-syms --wide $so
             if ($LASTEXITCODE -or !($header -match "Machine:\s+$($spec.Machine)\s*$") -or
                 !($header -match 'Java_car_salt_player_RustBridge_protocolVersion$') -or
+                !($header -match 'Java_car_salt_player_RustBridge_completionAction$') -or
                 !($header -match 'Java_car_salt_player_RustBridge_preview$') -or
                 !($header -match 'Java_car_salt_player_RustBridge_transition$') -or
                 !($header -match 'Java_car_salt_player_RustBridge_reorder$')) {

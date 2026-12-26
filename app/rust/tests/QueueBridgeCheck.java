@@ -332,9 +332,52 @@ public final class QueueBridgeCheck {
         }
     }
 
+    private static void checkCompletion() throws Exception {
+        int checks=0;
+        int[] positions={Integer.MIN_VALUE,-1,0,1,14999,15000,20000,Integer.MAX_VALUE};
+        int[] durations={Integer.MIN_VALUE,0,5000,5001,20000,Integer.MAX_VALUE};
+        for(int flags=0;flags<64;flags++) {
+            for(int availability=-1;availability<=1;availability++) {
+                for(int pos:positions) for(int duration:durations) {
+                    int java=PlaybackEnd.decide(flags,pos,duration,availability);
+                    int rust=RustBridge.completionAction(flags,pos,duration,availability);
+                    if(java!=rust || java<0 || java>3)
+                        throw new AssertionError("end "+flags+" "+pos+" "+duration+" "+availability);
+                    checks++;
+                }
+            }
+        }
+        for(int[] invalid:new int[][]{{-1,0},{64,1},{43,2},{43,-2}}) {
+            if(RustBridge.completionAction(invalid[0],100,10000,invalid[1])!=-1
+                    || PlaybackEnd.decide(invalid[0],100,10000,invalid[1])!=-1)
+                throw new AssertionError("invalid completion input");
+        }
+        LinkedBlockingQueue<String> reports=new LinkedBlockingQueue<>();
+        RustBridge bridge=new RustBridge(reports::add);
+        try {
+            String[] labels={"忽略","续播","检查来源","保留进度"};
+            int[] states={PlaybackEnd.CURRENT|PlaybackEnd.READY,43,43,43};
+            int[] source={-1,1,-1,0};
+            for(int i=0;i<labels.length;i++){
+                bridge.compareEnd(states[i],1000,20000,source[i],i);
+                String report=reports.poll(5,TimeUnit.SECONDS);
+                if(report==null || !report.contains("曲尾决策一致，操作="+labels[i]))
+                    throw new AssertionError("end worker "+report);
+            }
+            bridge.compareEnd(43,1000,20000,0,PlaybackEnd.ADVANCE);
+            String mismatch=reports.poll(5,TimeUnit.SECONDS);
+            if(mismatch==null || !mismatch.contains("曲尾决策不一致") || bridge.enabled())
+                throw new AssertionError("end mismatch ignored");
+        } finally {
+            bridge.close();
+        }
+        System.out.println("OK: "+checks+" completion decisions, 4 rejected inputs, worker fallback");
+    }
+
     public static void main(String[] args) throws Exception {
         System.loadLibrary("chili_core");
-        if (RustBridge.protocolVersion() != 3) throw new AssertionError("protocol");
+        if (RustBridge.protocolVersion() != 4) throw new AssertionError("protocol");
+        checkCompletion();
         check(new int[0], -1, 0, false, 0);
         Random random = new Random(87363);
         for (int size : new int[]{1, 2, 7, 17, 256, 2084, 2085}) {

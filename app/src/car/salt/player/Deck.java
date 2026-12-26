@@ -21,7 +21,7 @@ public final class Deck extends Service {
     final ArrayDeque<Integer> explicitNext=new ArrayDeque<>(),history=new ArrayDeque<>();
     private AudioManager audioManager;
     private boolean hasFocus,focusPaused,ducked,destroyed;
-    private final AudioManager.OnAudioFocusChangeListener focusListener=change->this.clock.post(()->focusChanged(change));
+    private AudioManager.OnAudioFocusChangeListener focusListener;
     private final BroadcastReceiver noisy=new BroadcastReceiver(){public void onReceive(Context c,Intent i){if(AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(i.getAction()))pauseTrack();}};
 
     private final android.util.LruCache<String,JSONObject> gainCache=new android.util.LruCache<>(2048);
@@ -47,7 +47,9 @@ public final class Deck extends Service {
     private Runnable prepareTimeout;
     private static final int[] STORAGE_RETRY_MS={300,1000,2500};
     private static final long STORAGE_MOUNT_WINDOW_MS=90000;
-    private static final int PREMATURE_END_TOLERANCE_MS=5000;
+    // Do not invalidate in-progress preparation or ReplayGain work when seeking or pausing.
+    private int completionEpoch;
+    private boolean probingEnd;
     private long storageFailureAt=-1;
     private int storageAttempts;
     private boolean storageRetryPending;
@@ -57,6 +59,7 @@ public final class Deck extends Service {
     private final BroadcastReceiver shutdown=new BroadcastReceiver(){public void onReceive(Context c,Intent i){
         if(!Intent.ACTION_SHUTDOWN.equals(i.getAction()))return;
         if(want||ready||loading)pauseForStorageInterruption("","系统关机，已暂停并保留进度 ");
+        else cancelStorageRetry();
         closeSession("系统关机");
     }};
     private final BroadcastReceiver storage=new BroadcastReceiver(){public void onReceive(Context c,Intent i){
@@ -205,11 +208,20 @@ public final class Deck extends Service {
     String audioSpec(){return ready&&audio!=null?audio.audioSpec():"";}
     long loadingSince(){return requestAt;}
     int softwareFrames(){return audio==null?0:audio.decodedFrames();}
-    int position(){return ready?audio.getCurrentPosition():mark;}
+    int position(){return ready&&!probingEnd?audio.getCurrentPosition():mark;}
     int duration(){int actual=ready?Math.max(0,audio.getDuration()):0;return actual>0?actual:current()==null?0:Math.max(0,current().data.optInt("duration",0));}
     void restoreIndices(ArrayDeque<Integer> target,JSONArray values){if(values!=null)for(int i=0;i<values.length();i++){int value=values.optInt(i,-1);if(value>=0&&value<queue.size())target.add(value);}}
     JSONObject positionState()throws Exception{return new JSONObject().put("revision",revision).put("index",index).put("mark",mark).put("mode",mode).put("next",new JSONArray(explicitNext)).put("history",new JSONArray(history));}
-    void seek(int p){mark=Math.max(0,p);if(ready)audio.seekTo(mark);persist(false);state();}
+    void seek(int p){
+        if(closed||destroyed)return;
+        completionEpoch++;
+        mark=Math.max(0,p);
+        if(ready&&!probingEnd)audio.seekTo(mark);
+        persist(false);
+        // END has stopped this stream. Reopen at the new mark only with play intent and focus.
+        if(probingEnd&&want&&!focusPaused)resumeTrack("中断后定位");
+        else state();
+    }
     void saveMark(){mark=position();persist(false);}
     void persist(boolean list){
         if(!restored)return;
@@ -405,7 +417,7 @@ public final class Deck extends Service {
                 step==null?null:RustBridge.snapshot(index,mode,order,explicitNext,history));
     }
     void step(int delta,boolean finished){
-        if(!restored||queue.isEmpty())return;
+        if(closed||destroyed||!restored||queue.isEmpty())return;
         int pos=cursor();
         if(delta<0){
             RustBridge.Step step=beforeEdit(RustBridge.PREVIOUS,0);
@@ -429,6 +441,7 @@ public final class Deck extends Service {
     }
     void toggle(){if(want)pauseTrack();else resumeTrack();}
     void pauseTrack(){
+        completionEpoch++;
         if(storageFailureAt>=0){release();message="";}
         else cancelStorageRetry();
         want=false;if(audio!=null)audio.pause();saveMark();abandonFocus();Journal.event(this,"暂停播放，进度 "+mark+" ms");
@@ -440,9 +453,16 @@ public final class Deck extends Service {
     }
     private boolean takeFocus(){
         if(hasFocus&&!focusPaused)return true;
-        int result=audioManager.requestAudioFocus(focusListener,AudioManager.STREAM_MUSIC,AudioManager.AUDIOFOCUS_GAIN);
+        if(focusListener!=null)abandonFocus();
+        AudioManager.OnAudioFocusChangeListener request=new AudioManager.OnAudioFocusChangeListener(){
+            @Override public void onAudioFocusChange(int change){
+                clock.post(()->{if(focusListener==this)focusChanged(change);});
+            }
+        };
+        int result=audioManager.requestAudioFocus(request,AudioManager.STREAM_MUSIC,AudioManager.AUDIOFOCUS_GAIN);
         playbackEvent("音频焦点：申请媒体播放，结果="+(result==AudioManager.AUDIOFOCUS_REQUEST_GRANTED?"获准":"未获准"));
         if(result!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED)return false;
+        focusListener=request;
         finishDuck("重新申请获准");
         hasFocus=true;focusPaused=false;ducked=false;return true;
     }
@@ -450,7 +470,9 @@ public final class Deck extends Service {
         finishDuck("释放焦点");
         if(hasFocus||focusPaused||ducked)playbackEvent("音频焦点：释放");
         hasFocus=false;focusPaused=false;ducked=false;
-        audioManager.abandonAudioFocus(focusListener);
+        AudioManager.OnAudioFocusChangeListener previous=focusListener;
+        focusListener=null;
+        if(previous!=null)audioManager.abandonAudioFocus(previous);
         if(audio!=null)audio.setDucking(false);
     }
     private void applyFocusVolume(boolean lower){
@@ -468,6 +490,7 @@ public final class Deck extends Service {
             pauseTrack();return;
         }
         if(change==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT){
+            completionEpoch++;
             boolean wasPlaying=playing();
             focusPaused=true;if(audio!=null)audio.pause();saveMark();
             playbackEvent("音频焦点：临时丢失，"+(wasPlaying&&!playing()?"音乐已暂停":"等待恢复后播放"));
@@ -487,6 +510,11 @@ public final class Deck extends Service {
             finishDuck("焦点恢复");
             ducked=false;
             if(want&&ready){
+                if(probingEnd){
+                    if(wasPaused)resumeTrack("中断后恢复焦点");
+                    else state();
+                    return;
+                }
                 audio.start();
                 if(wasPaused)playbackEvent("音频焦点："+(playing()?"音乐已恢复播放":"恢复播放后引擎尚未进入播放状态"));
             }
@@ -496,12 +524,13 @@ public final class Deck extends Service {
     String playbackStatus(){if(!message.isEmpty())return message;if(current()==null)return "尚未选择歌曲";if(!want)return "已暂停";if(focusPaused)return "等待其他音频结束";if(!ready)return "正在读取音频…";return playing()?(ducked?"正在播放 · 暂时降低音量":"正在播放"):"正在缓冲…";}
     void resumeTrack(){resumeTrack("播放或续播");}
     boolean advanceClock(){return want&&ready&&!focusPaused;}
-    private void resumeTrack(String trigger){if(!restored||storageRetryPending)return;Track track=current();if(track==null)return;
+    private void resumeTrack(String trigger){if(destroyed||closed||!restored||storageRetryPending)return;Track track=current();if(track==null)return;
         if(!want)cancelStorageRetry();
         startTrack(track,trigger);
     }
     private void startTrack(Track track,String trigger){
         if(!takeFocus()){want=false;cancelStorageRetry();message="其他应用正在使用音频，请稍后重试";state();return;}
+        if(probingEnd)release();
         if(explicitNext.removeFirstOccurrence(index))persist(false);
         if(!ready&&audio==null&&!loading)requestAt=SystemClock.elapsedRealtime();
         playbackProblem="";playbackEvent((track.remote()?"服务器":"本地")+"播放请求，队列第 "+(index+1)+" 首，触发="+trigger+"，标题="+track.title().replaceAll("[\\r\\n]"," "));
@@ -516,7 +545,7 @@ public final class Deck extends Service {
     }
     private void retryStorage(boolean mounted){
         Track track=current();
-        if(destroyed||track==null||track.remote())return;
+        if(destroyed||closed||track==null||track.remote())return;
         boolean lateMount=mounted&&SystemClock.elapsedRealtime()<waitForMountUntil;
         if(!storageRetryPending&&!lateMount)return;
         clock.removeCallbacks(storageRetryTask);
@@ -734,19 +763,30 @@ public final class Deck extends Service {
         playbackEvent(logPrefix+mark+" ms"+(track==null?"":"，标题="+track.title()));
         state();
     }
+    private int endDecision(boolean current,boolean local,int pos,int dur,int availability){
+        int flags=(current?PlaybackEnd.CURRENT:0)|(want?PlaybackEnd.WANT:0)
+                |(focusPaused?PlaybackEnd.FOCUS_PAUSED:0)|(local?PlaybackEnd.LOCAL:0)
+                |(closed||destroyed?PlaybackEnd.CLOSED:0)|(ready?PlaybackEnd.READY:0);
+        int action=PlaybackEnd.decide(flags,pos,dur,availability);
+        rust.compareEnd(flags,pos,dur,availability,action);
+        return action;
+    }
     private void completed(SoftPlayer p){
-        if(p!=audio)return;
+        if(p!=audio||destroyed||closed||!ready)return;
         Track track=current();
         int pos=p.getCurrentPosition(),dur=duration();
-        if(track!=null&&!track.remote()&&dur>PREMATURE_END_TOLERANCE_MS&&pos>=0&&(dur-pos)>PREMATURE_END_TOLERANCE_MS){
-            final int savedPos=pos>0?pos:mark,token=generation;
+        int action=endDecision(track!=null,track!=null&&!track.remote(),pos,dur,PlaybackEnd.UNKNOWN);
+        if(action==PlaybackEnd.PROBE){
+            final int savedPos=pos>0?pos:mark,token=++completionEpoch;
             final Uri uri=Uri.parse(track.id());
-            mark=savedPos;persist(false);
+            probingEnd=true;mark=savedPos;persist(false);
             reader.execute(()->{
                 boolean readable=SourceAccess.isReadable(Deck.this,uri);
                 clock.post(()->{
-                    if(destroyed||token!=generation||audio!=p)return;
-                    if(!readable){
+                    if(destroyed||closed)return;
+                    int result=endDecision(token==completionEpoch&&audio==p&&current()==track,
+                            true,pos,dur,readable?PlaybackEnd.READABLE:PlaybackEnd.UNREADABLE);
+                    if(result==PlaybackEnd.PRESERVE){
                         mark=savedPos;persist(false);
                         release();want=false;abandonFocus();stopForeground(true);notificationShown=false;
                         message="存储读取中断，已保留当前进度";
@@ -754,19 +794,19 @@ public final class Deck extends Service {
                         state();
                         return;
                     }
-                    if(!want)return;
+                    if(result!=PlaybackEnd.ADVANCE)return;
                     playbackEvent("本地音频提前结束（"+savedPos+"/"+dur+" ms），来源仍可读，继续下一首");
                     step(1,true);
                 });
             });
             return;
         }
-        step(1,true);
+        if(action==PlaybackEnd.ADVANCE)step(1,true);
     }
     private void failed(String reason){if(ready)try{saveMark();}catch(Exception ignored){}release();want=false;abandonFocus();
         Journal.event(this,"播放最终失败："+reason);message=reason;stopForeground(true);notificationShown=false;state();}
     void release(){cancelStorageRetry();releaseAudio();}
-    private void releaseAudio(){if(prepareTimeout!=null){clock.removeCallbacks(prepareTimeout);prepareTimeout=null;}appliedGainDb=0;releaseGain();generation++;gainPending=false;preparedPlayer=null;preparedTrack=null;preparedCopy=null;loading=false;copied=false;ready=false;if(audio!=null){audio.release();audio=null;}if(cached!=null){cached.delete();cached=null;}}
+    private void releaseAudio(){probingEnd=false;if(prepareTimeout!=null){clock.removeCallbacks(prepareTimeout);prepareTimeout=null;}appliedGainDb=0;releaseGain();generation++;gainPending=false;preparedPlayer=null;preparedTrack=null;preparedCopy=null;loading=false;copied=false;ready=false;if(audio!=null){audio.release();audio=null;}if(cached!=null){cached.delete();cached=null;}}
     void releaseGain(){}
     void refreshGain(){
         if(audio==null||!ready)return;

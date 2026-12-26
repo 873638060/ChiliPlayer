@@ -2,14 +2,15 @@
 
 ## 当前边界
 
-0.8.11（44）使用 Java 和 Rust 做队列对照。Android 的 `Deck` 持有真实队列，负责播放决策、音频焦点和唯一的存档写入。BASS、原生 View 和旧数据格式保持沿用。
+0.8.12（45）使用 Java 和 Rust 对照队列变更与曲尾处理。Android 的 `Deck` 持有真实队列，负责播放决策、音频焦点和唯一的存档写入。BASS、原生 View 和旧数据格式保持沿用。
 
 | 模块 | 当前职责 |
 |---|---|
 | [player-core](player-core/src/lib.rs) | 无 Android 依赖。按原列表索引计算当前顺序位置、手动下一首、自然续播。乱序轮次结束时兼容 Java 的字符串哈希和随机数规则 |
 | [队列模型](player-core/src/queue.rs) | 独立执行选曲、上一首、下一首、自然续播、插播、删除、清空及可复现的模式切换 |
 | [单步对照](player-core/src/transition.rs) | 读取操作前快照，执行一步并返回完整整数状态。需要新顺序时由独立的重排入口接收种子及新列表长度 |
-| [player-jni](player-jni/src/lib.rs) | 协议版本 3。保留三项预览和单步重放，新增重排接口，限制读入长度及重排后的最大曲目数 |
+| [曲尾判断](player-core/src/completion.rs) | 根据播放意图、回调有效性、焦点、进度和来源检查结果计算处理方式 |
+| [player-jni](player-jni/src/lib.rs) | 协议版本 4。保留三项预览、单步重放和重排接口，新增只接收整数的 `completionAction` |
 | [RustBridge](../src/car/salt/player/RustBridge.java) | 使用后台线程比对结果。连续切换时只保留最新待处理快照。缺库、协议错误或发现差异时停用本次服务的对照 |
 
 预览只在队列修订号或长度发生变化时重建顺序数组。源索引和播放顺序位置均从零开始，含义不同。空队列的三项预览都为 -1。歌曲文件、标题、账号、音频数据和 Android 对象不会传入 Rust。
@@ -20,6 +21,20 @@
 - 媒体键匹配在 Java 完成，插播传入匹配的后续源索引，新建项传 -1。恢复核对 Java 已读取并整理好的状态，磁盘读写仍由 Java 负责。
 - 每次新洗牌由 Java 抽取一个 64 位种子。两端以此分别创建与 `java.util.Random` 一致的随机数流。整批随机先抽首曲，再继续洗牌。切入随机保留当前曲目和待插播项。手动和自然跨轮都按旧修订号选首曲，排除刚播完的尾曲，再用新种子洗牌。磁盘继续保存完整顺序，无需保存种子。
 - 整批选曲和随机播放都核对新列表的索引顺序、选中位置及清空后的历史和插播。媒体内容及文件身份只由 Java 处理。旧存档若在随机队尾仍有待插播项，跳过该次跨轮重放，保留预览。
+
+## 曲尾回调与存储中断
+
+[Java 判断](../src/car/salt/player/PlaybackEnd.java)同步给出处理方式。Rust 在后台独立计算相同输入。两端共用输入协议，Java 执行所有播放和存储操作。对照仍会合并待处理任务，日志只记录每种结果的首次一致及发现的差异。
+
+| 输入 | 协议含义 |
+|---|---|
+| flags | 1 为当前请求，2 为希望播放，4 为焦点暂停，8 为本地来源，16 为会话已关闭，32 为音频已就绪。按位组合 |
+| position、duration | 播放进度和时长，单位为毫秒 |
+| availability | −1 未探测，0 不可读，1 可读 |
+
+无效请求、已暂停、已失去焦点、未就绪或关闭时忽略回调。正常曲尾自动续播。本地播放提前超过 5 秒结束且进度非负时，先异步检查来源，再核对请求是否仍然有效。可读则续播，不可读则保留曲目和进度。返回值 0、1、2、3 分别表示忽略、续播、检查来源、保留进度。非法标记或来源状态返回 −1。
+
+音频线程送出的结束通知携带播放和定位序号。定位期间发生的结束在定位完成后结合通道状态处理。提前结束探测期间，用户定位会保留新进度，并在具备焦点和播放意图时重开当前曲目。每次重新申请焦点均使用独立监听器。关机广播取消挂载重试，迟到的媒体切歌和定位命令不能改写进度。
 
 ## JNI 调用中断后的处理
 
@@ -48,16 +63,16 @@ $env:ANDROID_NDK_HOME = 'C:\Android\Sdk\ndk\25.2.9519653'
 
 示例 NDK 路径需与本机安装位置一致。脚本也支持 ANDROID_NDK_ROOT 或仅存放于本机的 `build/toolchain/ndk.path`。如在 `build/toolchain/` 下提供独立的 cargo、rustup 目录，脚本会优先使用，执行结束后恢复原进程环境。
 
-- 主机验证运行 19 项纯 Rust 测试。桌面 JVM 加载实际动态库，检查 6,301 组预览、5,331 组单步变更和 318 组重排，另有 26 组应拒绝的变更及 34 组应拒绝的重排。
+- 主机验证运行 23 项纯 Rust 测试。桌面 JVM 加载实际动态库，检查 6,301 组预览、5,331 组单步变更、318 组重排和 9,216 组曲尾判断，另有 26 组应拒绝的变更、34 组应拒绝的重排和 4 组非法曲尾输入。
 - [故障测试](tests/QueueFaultCheck.java)分别验证缺库、旧协议和重排结果错误。[中断测试](tests/QueueExitCheck.java)在独立 JVM 内由测试库在握手时退出，校验退出码 86、同版本拦截、跨版本重试、正常异常路径清理及标记创建和删除失败。两份故障库只编译到桌面测试目录。
 - [连续操作测试](tests/QueueSoakCheck.java)在 96 MiB Java 堆上对 2,084 首队列跑 8 轮，包含手动和自然跨轮、插播、上一首、恢复和历史截断。后台测试共提交 18,728 次，逐轮确认最后一次恢复的日志，再验证同一标记路径可供新服务使用。中间被合并的任务不计作完成。
-- Android 构建为 API 23 的 armeabi-v7a 和 arm64-v8a 输出动态库，校验 ELF 机器类型及四个 JNI 导出。正式打包入口仍为 `app/build.ps1`。可单独运行[接口检查](tests/check-android-api.ps1)，比对两个 Rust 库的强制导入符号和 NDK API 23 接口库。该检查不能证明设备运行兼容性。
+- Android 构建为 API 23 的 armeabi-v7a 和 arm64-v8a 输出动态库，校验 ELF 机器类型及五个 JNI 导出。正式打包入口仍为 `app/build.ps1`。可单独运行[接口检查](tests/check-android-api.ps1)，比对两个 Rust 库的强制导入符号和 NDK API 23 接口库。该检查不能证明设备运行兼容性。
 
 ## 仓库内的 Android 离线回归
 
-在已有当前版本 APK 和配套的 `build/chiliplayer/classes` 时，从根目录运行 `pwsh -NoProfile -File app/tests/robolectric/run.ps1`。脚本只运行仓库内的目录授权、队列恢复和 Java 备用路径测试，模拟 API 23 与 28，共 24 项。它不连接设备，不执行应用构建，也不联网下载依赖。执行前要确保 APK、Java 类与待测源码来自同一次构建。
+在已有当前版本 APK 和配套的 `build/chiliplayer/classes` 时，从根目录运行 `pwsh -NoProfile -File app/tests/robolectric/run.ps1`。脚本运行仓库内的目录授权、队列恢复、Java 备用路径、[播放中断](../tests/robolectric/PlaybackInterruptionTest.java)和[曲尾回调](../tests/robolectric/SoftPlayerEndTest.java)测试，模拟 API 23 与 28，共 56 项。它不连接设备，不执行应用构建，也不联网下载依赖。执行前要确保 APK、Java 类与待测源码来自同一次构建。
 
-需要 Android SDK 36 和 Android Studio JBR。Gradle 缓存需包含[脚本](../tests/robolectric/run.ps1)列出的 Robolectric 4.17 等依赖，Maven 本地仓库需要 Android 6、9 和 16 的 `android-all-instrumented` 文件。路径可以通过 `-Jdk`、`-Sdk`、`-GradleCache`、`-MavenRepo` 指定。本机完整的 202 项回归另用了历史测试文件，已包含这 24 项。
+需要 Android SDK 36 和 Android Studio JBR。Gradle 缓存需包含[脚本](../tests/robolectric/run.ps1)列出的 Robolectric 4.17 等依赖，Maven 本地仓库需要 Android 6、9 和 16 的 `android-all-instrumented` 文件。路径可以通过 `-Jdk`、`-Sdk`、`-GradleCache`、`-MavenRepo` 指定。本机完整的 234 项回归另用了历史测试文件，已包含这 56 项。
 
 ## 设备核对和后续切换条件
 

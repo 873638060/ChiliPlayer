@@ -1,4 +1,13 @@
-轻椒音乐 / ChiliPlayer 0.8.11（44）开发中
+轻椒音乐 / ChiliPlayer 0.8.12（45）开发中
+修复曲尾、定位、音频焦点与关机挂载重试之间的时序问题。JNI 协议 4 新增曲尾处理对照。Java 继续控制播放和存档。
+
+开发包 dist/ChiliPlayer-0.8.12.apk 共 1,636,418 字节，SHA256 为 a0a8b77b08e6b6e2122c2f9daa6da2f9d04c748be026388bad35df896b544c3c。沿用原签名，支持 ARM32 和 ARM64。未发布新版 Release。
+本地 build/review-0.8.12/ 保留签名、14 个库、API 23 接口、23 项 Rust 测试、9,216 组曲尾判断与队列对照记录。
+234 项 Android 离线回归通过，其中仓库内 56 项可用 pwsh -NoProfile -File app/tests/robolectric/run.ps1 独立复跑。
+
+Android 17 ARM64 手机从 0.8.11 覆盖升级，暂停位置差 7 毫秒。连续播放 113 次请求均有首个 PCM 回调，含 112 次自动续播。临近曲尾暂停、恢复和连续定位通过核对。模拟的关机和挂载时序不能代替车机验证。详见本地 build/review-0.8.12/device/实机测试报告.md。尚待实测 Android 6 ARM32 车机、U 盘拔插、断电、整夜播放和听感。
+
+0.8.11（44）开发记录
 后台 JNI 调用期间若进程退出，同一版本后续启动将跳过 Rust 队列对照，Java 继续控制播放和存档。详见 rust/README.md。
 
 本地开发包 dist/ChiliPlayer-0.8.11.apk 共 1,632,322 字节，SHA256 为 8eda7392b10bb6269bf6a8b3b91418217ee7046db35d5a3f70b8cd08115f0d54。原签名、v1/v2/v3、ZIP 对齐及 14 个原生库核验通过。未发布新版 Release。
