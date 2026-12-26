@@ -8,7 +8,9 @@
 
 本分支开始接入 [Rust 队列核心](app/rust/README.md)。Java 仍负责播放和存档，Rust 在后台独立核对当前队列位置、手动下一首和自然续播结果。首次接入保留原生 View、BASS 和 Android 6 支持。Kotlin 留待实测后单独评估。
 
-本地开发包 `dist/ChiliPlayer-0.8.8.apk` 共 1,607,746 字节，SHA256 为 `660ccd96d8bf8c8c80112cb1cea6d4cb3503c14c8e20c5d02bb958378308384e`。11 项 Rust 测试、6,301 组桌面 JNI 预览对照和 178 项 Android 离线回归通过。已核对原签名、ZIP 对齐及 14 个原生库。未安装到手机或车机，设备端 JNI 和实播性能待验证。本分支未发布新版 Release。
+本地开发包 `dist/ChiliPlayer-0.8.8.apk` 共 1,607,746 字节，SHA256 为 `660ccd96d8bf8c8c80112cb1cea6d4cb3503c14c8e20c5d02bb958378308384e`。11 项 Rust 测试、6,301 组桌面 JNI 预览对照和 178 项 Android 离线回归通过。已核对原签名、ZIP 对齐及 14 个原生库。本分支未发布新版 Release。
+
+已在一台 Android 17 ARM64 手机上从 0.8.7 覆盖升级。7 首随机队列顺序保持一致，单曲循环、自然续播、连续切歌、插播、移出队列和进程重启恢复通过定向测试。三次启动均记录 Rust 队列预览一致。FLAC、MP3、WAV、ALAC 静音样本共 18 次播放请求均产生 PCM 输出。实机记录见本地 `build/review-0.8.8/device/实机测试报告.md`。音质、长时间播放和 Android 6 ARM32 车机仍待验证。
 
 ## 正式版下载与使用
 
