@@ -3,6 +3,7 @@ package car.salt.player;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -11,9 +12,11 @@ import java.util.concurrent.TimeUnit;
 /** Runs with a desktop JVM and the actual JNI library, without an Android device. */
 public final class QueueBridgeCheck {
     private static int checks;
-    private static int transitions, rejected;
+    private static int transitions, rejected, reorders, rejectedReorders;
     private static final int RESTORE = 0, SELECT = 1, NEXT = 2, AUTO = 3, PREVIOUS = 4,
             INSERT = 5, REMOVE = 6, CLEAR = 7, CYCLE = 8;
+    private static final int ENTER_SHUFFLE = 9, WRAP_NEXT = 10, WRAP_AUTO = 11,
+            REPLACE = 12, SHUFFLE_ALL = 13;
 
     private static void check(int[] order, int cursor, int mode, boolean pending, int hash) {
         int index = order.length == 0 ? 0 : order[cursor];
@@ -46,6 +49,22 @@ public final class QueueBridgeCheck {
         else transitions++;
     }
 
+    private static void reorder(int op, int arg, int size, int hash, long seed,
+                                int[] before, int[] expected) {
+        int[] input = before == null ? null : before.clone();
+        int[] actual = RustBridge.reorder(op, arg, size, hash, seed, input);
+        if (!Arrays.equals(before, input) || !Arrays.equals(expected, actual)) {
+            int at = 0;
+            if (expected != null && actual != null)
+                while (at < expected.length && at < actual.length && expected[at] == actual[at]) at++;
+            throw new AssertionError("reorder " + reorders + "/" + rejectedReorders
+                    + " op=" + op + " arg=" + arg + " size=" + size + " hash=" + hash
+                    + " seed=" + seed + " offset=" + at + " inputChanged=" + !Arrays.equals(before, input));
+        }
+        if (expected == null) rejectedReorders++;
+        else reorders++;
+    }
+
     // Model Deck using stable track identities. Only serialization derives source indices,
     // so insertion/removal tests do not copy the native index-shifting algorithm.
     private static final class Model {
@@ -64,14 +83,16 @@ public final class QueueBridgeCheck {
 
         int[] snapshot() {
             int[] state = new int[5 + order.size() + pending.size() + history.size()];
-            state[0] = current == null ? 0 : source.indexOf(current);
+            IdentityHashMap<Object,Integer> indices = new IdentityHashMap<>(source.size());
+            for (int i = 0; i < source.size(); i++) indices.put(source.get(i), i);
+            state[0] = current == null ? 0 : indices.get(current);
             state[1] = mode;
             state[2] = source.size();
             state[3] = pending.size();
             state[4] = history.size();
             int i = 5;
             for (List<Object> list : Arrays.asList(order, pending, history))
-                for (Object song : list) state[i++] = source.indexOf(song);
+                for (Object song : list) state[i++] = indices.get(song);
             return state;
         }
 
@@ -79,6 +100,34 @@ public final class QueueBridgeCheck {
             pending.remove(current);
             order.removeAll(pending);
             order.addAll(order.indexOf(current) + 1, pending);
+        }
+
+        void reordered(int op, int arg, int size, int hash, long seed) {
+            int[] before = snapshot();
+            Random random = new Random(seed);
+            if (op == ENTER_SHUFFLE) {
+                mode = 1;
+            } else if (op == WRAP_NEXT || op == WRAP_AUTO) {
+                // The old revision selects the next track independently of the new shuffle.
+                history.add(current);
+                if (history.size() > 256) history.remove(0);
+                current = order.get(new Random(hash).nextInt(order.size() - 1));
+            } else if (op == REPLACE || op == SHUFFLE_ALL) {
+                source.clear();
+                for (int i = 0; i < size; i++) source.add(new Object());
+                pending.clear();
+                history.clear();
+                if (op == SHUFFLE_ALL) mode = 1;
+                current = source.get(op == SHUFFLE_ALL ? random.nextInt(size) : arg);
+            } else throw new AssertionError(op);
+            order.clear();
+            order.addAll(source);
+            if (mode == 1 && size > 0) {
+                Collections.shuffle(order, random);
+                Collections.swap(order, 0, order.indexOf(current));
+            }
+            placePending();
+            reorder(op, arg, size, hash, seed, before, snapshot());
         }
 
         void step(int op, int arg) {
@@ -193,6 +242,69 @@ public final class QueueBridgeCheck {
         for (int op : new int[]{SELECT, REMOVE, INSERT}) transition(op, 2, end, null);
     }
 
+    private static void checkReorders() {
+        long[] seeds = {0L, 1L << 40, -1L, Long.MIN_VALUE, Long.MAX_VALUE, -0x123456789abL};
+        int[] hashes = {Integer.MIN_VALUE, Integer.MIN_VALUE, -37, 0, 97, Integer.MAX_VALUE};
+        for (int n : new int[]{0, 1, 2, 7, 17, 2084, 8192}) {
+            for (int i = 0; i < seeds.length; i++) {
+                long seed = seeds[i];
+                int hash = hashes[i];
+                Random fixture = new Random(4400L + n);
+                Model q = new Model(n, 0, fixture);
+                if (n >= 7) {
+                    q.current = q.source.get(2);
+                    q.history.addAll(q.source.subList(0, 2));
+                    q.pending.add(q.source.get(n - 1));
+                    q.pending.add(q.source.get(n - 2));
+                    q.placePending();
+                }
+                q.reordered(ENTER_SHUFFLE, -1, n, hash, seed);
+                if (n == 0) continue;
+                if (n > 1) {
+                    for (int op : new int[]{WRAP_NEXT, WRAP_AUTO}) {
+                        q = new Model(n, 1, fixture);
+                        q.current = q.order.get(n - 1);
+                        int past = i % 3 == 0 ? 0 : 254 + i % 3;
+                        for (int j = 0; j < past; j++) q.history.add(q.order.get(j % n));
+                        q.reordered(op, Integer.MAX_VALUE, n, hash, seed);
+                    }
+                }
+                for (int mode = 0; mode < 3; mode++) {
+                    for (int op : new int[]{REPLACE, SHUFFLE_ALL}) {
+                        q = new Model(i == 0 ? 0 : 7, mode, fixture);
+                        if (!q.source.isEmpty()) {
+                            q.pending.add(q.order.get(1));
+                            q.history.add(q.order.get(4));
+                        }
+                        int arg = op == SHUFFLE_ALL ? -1 : i % 2 == 0 ? n - 1 : n / 2;
+                        q.reordered(op, arg, n, hash, seed);
+                    }
+                }
+            }
+        }
+        int[] empty = new int[5], end = {1,1,2,0,0,0,1};
+        for (int op : new int[]{WRAP_NEXT, WRAP_AUTO}) {
+            reorder(op, 0, 0, 0, 0, empty, null);
+            reorder(op, 0, 1, 0, 0, new int[]{0,1,1,0,0,0}, null);
+            reorder(op, 0, 2, 0, 0, new int[]{1,0,2,0,0,0,1}, null);
+            reorder(op, 0, 2, 0, 0, new int[]{0,1,2,0,0,0,1}, null);
+            reorder(op, 0, 2, 0, 0, new int[]{1,1,2,1,0,0,1,0}, null);
+            reorder(op, 0, 3, 0, 0, end, null);
+        }
+        reorder(ENTER_SHUFFLE, 0, 2, 0, 0, end, null);
+        reorder(ENTER_SHUFFLE, 0, 1, 0, 0, empty, null);
+        for (int op : new int[]{REPLACE, SHUFFLE_ALL}) {
+            for (int n : new int[]{-1, 0, 8193, Integer.MAX_VALUE})
+                reorder(op, 0, n, 0, 0, end, null);
+            for (int[] bad : new int[][]{null, {}, {0,0,2,0,0,0,0}, {0,1,1,1,0,0,0}})
+                reorder(op, 0, 7, 0, 0, bad, null);
+        }
+        reorder(REPLACE, -1, 7, 0, 0, end, null);
+        reorder(REPLACE, 7, 7, 0, 0, end, null);
+        reorder(CYCLE, 0, 2, 0, 0, end, null);
+        reorder(14, 0, 2, 0, 0, end, null);
+    }
+
     private static void checkStepWorker() throws Exception {
         for (java.util.List<Integer> legacy : Arrays.asList(Arrays.asList(0),Arrays.asList(1,1))) {
             if (RustBridge.snapshot(0,0,Arrays.asList(0,1,2),legacy,Arrays.asList(1,1))!=null)
@@ -222,7 +334,7 @@ public final class QueueBridgeCheck {
 
     public static void main(String[] args) throws Exception {
         System.loadLibrary("chili_core");
-        if (RustBridge.protocolVersion() != 2) throw new AssertionError("protocol");
+        if (RustBridge.protocolVersion() != 3) throw new AssertionError("protocol");
         check(new int[0], -1, 0, false, 0);
         Random random = new Random(87363);
         for (int size : new int[]{1, 2, 7, 17, 256, 2084, 2085}) {
@@ -251,6 +363,7 @@ public final class QueueBridgeCheck {
             throw new AssertionError("invalid snapshot accepted");
         }
         checkTransitions();
+        checkReorders();
         checkStepWorker();
         LinkedBlockingQueue<String> reports = new LinkedBlockingQueue<>();
         RustBridge bridge = new RustBridge(reports::add);
@@ -265,6 +378,7 @@ public final class QueueBridgeCheck {
             bridge.close();
         }
         System.out.println("OK: " + checks + " queue previews, " + transitions + " transitions, "
-                + rejected + " rejected transitions, invalid previews and worker fallback");
+                + rejected + " rejected transitions, " + reorders + " reorders, "
+                + rejectedReorders + " rejected reorders, invalid previews and worker fallback");
     }
 }

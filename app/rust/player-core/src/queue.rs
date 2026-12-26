@@ -118,6 +118,32 @@ impl Queue {
         }
     }
 
+    /// An explicit selection keeps the existing mode. Shuffle-all draws the
+    /// starting track and the permutation from the same Java random stream.
+    pub(crate) fn replace(&mut self, size: usize, selected: Option<i32>) -> Result<(), QueueError> {
+        if size == 0 || size > i32::MAX as usize {
+            return Err(QueueError::Capacity);
+        }
+        if selected.is_some_and(|id| id as usize >= size) {
+            return Err(QueueError::InvalidIndex);
+        }
+        self.state
+            .order
+            .try_reserve_exact(size.saturating_sub(self.state.order.len()))
+            .map_err(|_| QueueError::Capacity)?;
+        self.clear();
+        self.state.order.resize(size, 0);
+        self.state.index = match selected {
+            Some(id) => id,
+            None => {
+                self.state.mode = SHUFFLE;
+                self.random.below(size) as i32
+            }
+        };
+        self.reset_order(self.state.index);
+        Ok(())
+    }
+
     /// Match only upcoming tracks, in playback order. Duplicate tracks before
     /// the cursor must not be moved out of history.
     pub fn insert_next(

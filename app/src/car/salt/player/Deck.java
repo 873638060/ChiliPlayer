@@ -229,10 +229,13 @@ public final class Deck extends Service {
     // queue stays in source order. All navigation and display use these source indices.
     final ArrayList<Integer> order=new ArrayList<>();
     private void resetOrder(boolean shuffle,int first){
+        resetOrder(shuffle,first,random);
+    }
+    private void resetOrder(boolean shuffle,int first,Random generator){
         order.clear();
         for(int i=0;i<queue.size();i++)order.add(i);
         if(shuffle&&!order.isEmpty()){
-            Collections.shuffle(order,random);
+            Collections.shuffle(order,generator);
             Collections.swap(order,0,order.indexOf(first));
         }
         placePending();
@@ -264,22 +267,34 @@ public final class Deck extends Service {
     }
     void cycleMode(){
         if(!restored)return;
-        // A freshly shuffled order depends on Java's live random generator.
-        RustBridge.Step step=mode==0?null:beforeEdit(RustBridge.CYCLE,0);
+        long seed=mode==0?random.nextLong():0L;
+        RustBridge.Step step=mode==0
+                ?beforeEdit(RustBridge.ENTER_SHUFFLE,0,queue.size(),seed)
+                :beforeEdit(RustBridge.CYCLE,0);
         mode=(mode+1)%3;
-        if(mode!=2)resetOrder(mode==1,index);
+        if(mode!=2)resetOrder(mode==1,index,mode==1?new Random(seed):random);
         mark=position();saveList();afterEdit(step);state();
     }
     void shuffle(List<Track> tracks){
-        if(!restored||tracks.isEmpty())return;
-        mode=1;
-        replace(tracks,random.nextInt(tracks.size()));
+        replace(tracks,0,true);
     }
     void replace(List<Track> tracks,int selected){
+        replace(tracks,selected,false);
+    }
+    private void replace(List<Track> tracks,int selected,boolean shuffleAll){
         if(tracks.isEmpty()||!restored)return;
+        // Use one independent stream per shuffle, whether diagnostics run or not.
+        // Random play draws the starting item before Fisher-Yates uses that stream.
+        boolean shuffled=shuffleAll||mode==1;
+        long seed=shuffled?random.nextLong():0L;
+        Random generator=shuffled?new Random(seed):random;
+        int first=shuffleAll?generator.nextInt(tracks.size()):Math.max(0,Math.min(selected,tracks.size()-1));
+        RustBridge.Step step=beforeEdit(shuffleAll?RustBridge.SHUFFLE_ALL:RustBridge.REPLACE,
+                shuffleAll?0:first,tracks.size(),seed);
+        if(shuffleAll)mode=1;
         release();queue.clear();queue.addAll(tracks);explicitNext.clear();history.clear();
-        index=Math.max(0,Math.min(selected,queue.size()-1));mark=0;
-        resetOrder(mode==1,index);saveList();resumeTrack("手动选曲");
+        index=first;mark=0;
+        resetOrder(shuffled,index,generator);saveList();afterEdit(step);resumeTrack("手动选曲");
     }
     void shift(ArrayDeque<Integer> values,int at,int delta){
         ArrayDeque<Integer> copy=new ArrayDeque<>(values);values.clear();
@@ -352,10 +367,13 @@ public final class Deck extends Service {
         return order.get(0);
     }
     private RustBridge.Step beforeEdit(int op,int arg){
-        if(!rust.enabled()||destroyed||order.size()!=queue.size())return null;
+        return beforeEdit(op,arg,-1,0L);
+    }
+    private RustBridge.Step beforeEdit(int op,int arg,int newSize,long seed){
+        if(!rust.enabled()||destroyed||order.size()!=queue.size()||newSize>RustBridge.MAX_EDIT_SIZE)return null;
         if(op==RustBridge.INSERT&&arg<0&&order.size()>=RustBridge.MAX_EDIT_SIZE)return null;
         int[] before=RustBridge.snapshot(index,mode,order,explicitNext,history);
-        return before==null?null:new RustBridge.Step(op,arg,revision.hashCode(),before);
+        return before==null?null:new RustBridge.Step(op,arg,revision.hashCode(),before,newSize,seed);
     }
     private void afterEdit(RustBridge.Step step){
         if(step!=null)compareQueue(step);
@@ -393,9 +411,13 @@ public final class Deck extends Service {
         }
         int next=nextIndex(pos,finished);
         if(mode==1&&pos==order.size()-1&&order.size()>1){
-            resetOrder(true,next);
+            // The previous revision picks the first track. The new seed orders the rest.
+            long seed=random.nextLong();
+            RustBridge.Step step=explicitNext.isEmpty()?beforeEdit(
+                    finished?RustBridge.AUTO_ROUND:RustBridge.NEXT_ROUND,0,queue.size(),seed):null;
+            resetOrder(true,next,new Random(seed));
             history.addLast(index);while(history.size()>256)history.removeFirst();
-            release();index=next;mark=0;saveList();resumeTrack(finished?"自动续播":"手动切歌");return;
+            release();index=next;mark=0;saveList();afterEdit(step);resumeTrack(finished?"自动续播":"手动切歌");return;
         }
         select(next,finished?"自动续播":"手动切歌",finished?RustBridge.AUTO:RustBridge.NEXT);
     }

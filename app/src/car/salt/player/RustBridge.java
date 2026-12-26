@@ -14,22 +14,36 @@ final class RustBridge {
     static native int[] preview(int size, int index, int mode, boolean hasPending,
                                 int revisionHash, int[] order);
     static native int[] transition(int op, int argument, int revisionHash, int[] before);
+    static native int[] reorder(int op, int argument, int newSize, int revisionHash,
+                                long seed, int[] before);
 
     static final int RESTORE=0, SELECT=1, NEXT=2, AUTO=3, PREVIOUS=4,
-            INSERT=5, REMOVE=6, CLEAR=7, CYCLE=8;
+            INSERT=5, REMOVE=6, CLEAR=7, CYCLE=8, ENTER_SHUFFLE=9, NEXT_ROUND=10,
+            AUTO_ROUND=11, REPLACE=12, SHUFFLE_ALL=13;
     private static final String[] NAMES={"恢复","选曲","下一首","自然续播","上一首",
-            "插播","移出","清空","切换模式"};
+            "插播","移出","清空","切换模式","切入随机","手动跨轮","自然跨轮","整批替换","随机播放整批"};
     static final int MAX_EDIT_SIZE=8192;
 
     // Each step is self-contained. A dropped observation cannot desync later steps.
     static final class Step {
-        final int op, argument, revisionHash;
+        final int op, argument, revisionHash, newSize;
+        final long seed;
         final int[] before;
         Step(int op, int argument, int revisionHash, int[] before) {
+            this(op,argument,revisionHash,before,-1,0L);
+        }
+        Step(int op, int argument, int revisionHash, int[] before, int newSize, long seed) {
             this.op=op;
             this.argument=argument;
             this.revisionHash=revisionHash;
             this.before=before;
+            this.newSize=newSize;
+            this.seed=seed;
+        }
+        int[] replay() {
+            return op>=ENTER_SHUFFLE
+                    ? reorder(op,argument,newSize,revisionHash,seed,before)
+                    : transition(op,argument,revisionHash,before);
         }
     }
 
@@ -88,7 +102,7 @@ final class RustBridge {
                 if (!loaded) {
                     System.loadLibrary("chili_core");
                     int protocol = protocolVersion();
-                    if (protocol != 2) {
+                    if (protocol != 3) {
                         disable("Rust 队列对照协议不匹配，版本=" + protocol);
                         return;
                     }
@@ -108,7 +122,7 @@ final class RustBridge {
                     reporter.log("Rust 队列预览一致，条数=" + order.length);
                 }
                 if (step != null && after != null && !disabled) {
-                    int[] replay = transition(step.op,step.argument,step.revisionHash,step.before);
+                    int[] replay = step.replay();
                     if (disabled) return;
                     String name=NAMES[step.op];
                     if (!Arrays.equals(replay,after)) {

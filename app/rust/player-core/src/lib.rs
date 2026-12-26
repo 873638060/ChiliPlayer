@@ -5,7 +5,7 @@
 mod queue;
 mod transition;
 pub use queue::{Insertion, Queue, Snapshot};
-pub use transition::{transition, MAX_TRANSITION_WORDS};
+pub use transition::{reorder, transition, MAX_TRANSITION_WORDS};
 
 const SHUFFLE: i32 = 1;
 const REPEAT_ONE: i32 = 2;

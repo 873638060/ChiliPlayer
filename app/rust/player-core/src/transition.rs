@@ -6,7 +6,7 @@ const MAX_TRACKS: usize = 8192;
 const MAX_HISTORY: usize = 256;
 pub const MAX_TRANSITION_WORDS: usize = 5 + 2 * MAX_TRACKS + MAX_HISTORY;
 
-fn restore(words: &[i32]) -> Option<Queue> {
+fn restore(words: &[i32], seed: i64) -> Option<Queue> {
     let &[index, mode, size, next, past, ref lists @ ..] = words else {
         return None;
     };
@@ -30,7 +30,7 @@ fn restore(words: &[i32]) -> Option<Queue> {
     };
     // Queue::restore repairs old on-disk data. A live diagnostic must reject
     // every such repair: never compare against a different starting state.
-    let queue = Queue::restore(size, input, 0).ok()?;
+    let queue = Queue::restore(size, input, seed).ok()?;
     let state = queue.snapshot();
     (state.index == index
         && state.mode == mode
@@ -63,7 +63,7 @@ fn pack(state: &Snapshot) -> Option<Vec<i32>> {
 /// source indices of play order, explicit next items and playback history.
 /// Invalid snapshots and steps requiring host randomness return None.
 pub fn transition(op: i32, arg: i32, revision_hash: i32, before: &[i32]) -> Option<Vec<i32>> {
-    let mut queue = restore(before)?;
+    let mut queue = restore(before, 0)?;
     let state = queue.snapshot();
     match op {
         0 => {} // Restore only.
@@ -98,6 +98,39 @@ pub fn transition(op: i32, arg: i32, revision_hash: i32, before: &[i32]) -> Opti
         }
         7 => queue.clear(),
         8 if state.mode != 0 => queue.cycle_mode(),
+        _ => return None,
+    }
+    pack(queue.snapshot())
+}
+
+/// Protocol 3 reuses the protocol 2 snapshot and supplies a fresh shuffle
+/// seed. The previous revision hash still selects the first song at a wrap.
+pub fn reorder(
+    op: i32,
+    arg: i32,
+    new_size: i32,
+    revision_hash: i32,
+    seed: i64,
+    before: &[i32],
+) -> Option<Vec<i32>> {
+    let size = new_size as usize;
+    if size > MAX_TRACKS {
+        return None;
+    }
+    let mut queue = restore(before, seed)?;
+    let state = queue.snapshot();
+    match op {
+        9 if state.mode == 0 && size == state.order.len() => queue.cycle_mode(),
+        10 | 11
+            if state.mode == SHUFFLE
+                && size == state.order.len()
+                && size >= 2
+                && state.order.last() == Some(&state.index)
+                && state.pending.is_empty() =>
+        {
+            queue.advance(op == 11, revision_hash)?;
+        }
+        12 | 13 => queue.replace(size, (op == 12).then_some(arg)).ok()?,
         _ => return None,
     }
     pack(queue.snapshot())

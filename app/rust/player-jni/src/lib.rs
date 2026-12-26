@@ -1,7 +1,7 @@
 //! Stateless JNI boundary. No Android object or thread-local JNIEnv is retained.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use jni_sys::{jboolean, jclass, jint, jintArray, JNIEnv, JNI_FALSE};
+use jni_sys::{jboolean, jclass, jint, jintArray, jlong, JNIEnv, JNI_FALSE};
 use std::{
     ops::RangeInclusive,
     panic::{catch_unwind, UnwindSafe},
@@ -16,7 +16,7 @@ pub extern "system" fn Java_car_salt_player_RustBridge_protocolVersion(
     _: *mut JNIEnv,
     _: jclass,
 ) -> jint {
-    2
+    3
 }
 
 /// Returns [cursor, manual next, natural next], or null on invalid input.
@@ -74,6 +74,31 @@ pub unsafe extern "system" fn Java_car_salt_player_RustBridge_transition(
     unsafe {
         map_array(env, before, lengths, |snapshot| {
             player_core::transition(op, argument, revision_hash, snapshot)
+        })
+    }
+}
+
+/// Returns the result of a seeded shuffle or replacement on a live snapshot.
+///
+/// # Safety
+/// Invoked by the JVM with the current thread's environment and a valid local
+/// int[] reference or null. Neither is retained.
+#[no_mangle]
+pub unsafe extern "system" fn Java_car_salt_player_RustBridge_reorder(
+    env: *mut JNIEnv,
+    _: jclass,
+    op: jint,
+    argument: jint,
+    new_size: jint,
+    revision_hash: jint,
+    seed: jlong,
+    before: jintArray,
+) -> jintArray {
+    let lengths = 5..=player_core::MAX_TRANSITION_WORDS as jint;
+    // SAFETY: this native method receives its arguments directly from the JVM.
+    unsafe {
+        map_array(env, before, lengths, |snapshot| {
+            player_core::reorder(op, argument, new_size, revision_hash, seed, snapshot)
         })
     }
 }

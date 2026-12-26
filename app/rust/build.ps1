@@ -28,8 +28,22 @@ try {
         $jdk = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { 'C:/Program Files/Android/Android Studio/jbr' }
         $classes = (New-Item -ItemType Directory -Force "$work/bridge-check").FullName
         Invoke-Checked "$jdk/bin/javac.exe" @('-encoding','UTF-8','--release','8','-d',$classes,
-            "$root/app/src/car/salt/player/RustBridge.java","$PSScriptRoot/tests/QueueBridgeCheck.java")
+            "$root/app/src/car/salt/player/RustBridge.java","$PSScriptRoot/tests/QueueBridgeCheck.java",
+            "$PSScriptRoot/tests/QueueFaultCheck.java")
         Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueBridgeCheck')
+        # Each JVM loads exactly one library. The deliberately old fixture never enters rust-libs.
+        $old = (New-Item -ItemType Directory -Force "$work/bridge-check/protocol2").FullName
+        Invoke-Checked (Get-Command rustc.exe -ErrorAction Stop).Source @('--edition=2021','--crate-type','cdylib',
+            '--crate-name','chili_core','-o',"$old/chili_core.dll","$PSScriptRoot/tests/protocol2.rs")
+        foreach ($case in @('missing','protocol2','mismatch')) {
+            $library = switch ($case) {
+                'missing'  { "$work/bridge-check/no-library" }
+                'protocol2' { $old }
+                'mismatch' { "$target/debug" }
+            }
+            Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',
+                "-Djava.library.path=$library",'-cp',$classes,'car.salt.player.QueueFaultCheck',$case)
+        }
     } else {
         if (!$Ndk) { $Ndk = $env:ANDROID_NDK_ROOT }
         if (!$Ndk -and (Test-Path "$local/ndk.path")) {
@@ -53,7 +67,8 @@ try {
             if ($LASTEXITCODE -or !($header -match "Machine:\s+$($spec.Machine)\s*$") -or
                 !($header -match 'Java_car_salt_player_RustBridge_protocolVersion$') -or
                 !($header -match 'Java_car_salt_player_RustBridge_preview$') -or
-                !($header -match 'Java_car_salt_player_RustBridge_transition$')) {
+                !($header -match 'Java_car_salt_player_RustBridge_transition$') -or
+                !($header -match 'Java_car_salt_player_RustBridge_reorder$')) {
                 throw "Invalid JNI library for $triple"
             }
             $dest = (New-Item -ItemType Directory -Force "$work/rust-libs/$($spec.Abi)").FullName
