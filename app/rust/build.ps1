@@ -1,0 +1,65 @@
+param([switch]$HostTests, [string]$Ndk = $env:ANDROID_NDK_HOME)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path (Split-Path $PSScriptRoot)
+$work = Join-Path $root 'build/chiliplayer'
+$local = Join-Path $root 'build/toolchain'
+$target = Join-Path $work 'cargo-target'
+$manifest = Join-Path $PSScriptRoot 'Cargo.toml'
+$previous = @{}
+function Set-ProcessVariable([string]$Name, [string]$Value) {
+    if (!$previous.ContainsKey($Name)) { $previous[$Name] = [Environment]::GetEnvironmentVariable($Name) }
+    [Environment]::SetEnvironmentVariable($Name, $Value)
+}
+function Invoke-Checked([string]$Program, [string[]]$Arguments) {
+    & $Program @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Program failed ($LASTEXITCODE)" }
+}
+try {
+    if (Test-Path "$local/cargo/bin/cargo.exe") {
+        Set-ProcessVariable CARGO_HOME "$local/cargo"
+        Set-ProcessVariable RUSTUP_HOME "$local/rustup"
+        Set-ProcessVariable PATH "$local/cargo/bin;$env:PATH"
+    }
+    $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
+    $common = @('--locked', '--manifest-path', $manifest, '--target-dir', $target)
+    if ($HostTests) {
+        Invoke-Checked $cargo (@('test','-p','player-core') + $common)
+        Invoke-Checked $cargo (@('build','-p','player-jni') + $common)
+        $jdk = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { 'C:/Program Files/Android/Android Studio/jbr' }
+        $classes = (New-Item -ItemType Directory -Force "$work/bridge-check").FullName
+        Invoke-Checked "$jdk/bin/javac.exe" @('-encoding','UTF-8','--release','8','-d',$classes,
+            "$root/app/src/car/salt/player/RustBridge.java","$PSScriptRoot/tests/QueueBridgeCheck.java")
+        Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueBridgeCheck')
+    } else {
+        if (!$Ndk) { $Ndk = $env:ANDROID_NDK_ROOT }
+        if (!$Ndk -and (Test-Path "$local/ndk.path")) {
+            $Ndk = (Get-Content -Raw -LiteralPath "$local/ndk.path").Trim()
+        }
+        if (!$Ndk) { throw 'Set ANDROID_NDK_HOME to the NDK directory before building.' }
+        $bin = Join-Path $Ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin'
+        $clang = (Resolve-Path "$bin/clang.exe").Path
+        $targets = @(
+            @{ Abi='armeabi-v7a'; Triple='armv7-linux-androideabi'; Clang='armv7a-linux-androideabi23'; Machine='ARM' },
+            @{ Abi='arm64-v8a'; Triple='aarch64-linux-android'; Clang='aarch64-linux-android23'; Machine='AArch64' }
+        )
+        foreach ($spec in $targets) {
+            $triple = $spec.Triple
+            $prefix = 'CARGO_TARGET_' + $triple.ToUpperInvariant().Replace('-','_')
+            Set-ProcessVariable "${prefix}_LINKER" $clang
+            Set-ProcessVariable "${prefix}_RUSTFLAGS" "-C link-arg=--target=$($spec.Clang) -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libchili_core.so"
+            Invoke-Checked $cargo (@('build','--release','-p','player-jni','--target',$triple) + $common)
+            $so = "$target/$triple/release/libchili_core.so"
+            $header = & "$bin/llvm-readelf.exe" --file-header --dyn-syms --wide $so
+            if ($LASTEXITCODE -or !($header -match "Machine:\s+$($spec.Machine)\s*$") -or
+                !($header -match 'Java_car_salt_player_RustBridge_protocolVersion$') -or
+                !($header -match 'Java_car_salt_player_RustBridge_preview$')) {
+                throw "Invalid JNI library for $triple"
+            }
+            $dest = (New-Item -ItemType Directory -Force "$work/rust-libs/$($spec.Abi)").FullName
+            Copy-Item -LiteralPath $so -Destination "$dest/libchili_core.so" -Force
+            "$($spec.Abi) libchili_core.so $((Get-FileHash $so).Hash)"
+        }
+    }
+} finally {
+    foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
+}

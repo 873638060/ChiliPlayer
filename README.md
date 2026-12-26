@@ -4,11 +4,17 @@
 
 之所以产生这个项目，是因为想在 Android 6 老车机上听 U 盘里的歌，也能顺手播放自己服务器上的音乐。「轻椒」和「青椒」同音，取的是「轻量版椒盐」的意思。
 
-## 下载与使用
+## 0.8.8 开发中 · versionCode 41
+
+本分支开始接入 [Rust 队列核心](app/rust/README.md)。Java 仍负责播放和存档，Rust 在后台独立核对当前队列位置、手动下一首和自然续播结果。首次接入保留原生 View、BASS 和 Android 6 支持。Kotlin 留待实测后单独评估。
+
+本地开发包 `dist/ChiliPlayer-0.8.8.apk` 共 1,607,746 字节，SHA256 为 `660ccd96d8bf8c8c80112cb1cea6d4cb3503c14c8e20c5d02bb958378308384e`。11 项 Rust 测试、6,301 组桌面 JNI 预览对照和 178 项 Android 离线回归通过。已核对原签名、ZIP 对齐及 14 个原生库。未安装到手机或车机，设备端 JNI 和实播性能待验证。本分支未发布新版 Release。
+
+## 正式版下载与使用
 
 [下载 0.8.7 APK](https://github.com/873638060/ChiliPlayer/releases/download/v0.8.7/ChiliPlayer-0.8.7.apk) · [发布说明](https://github.com/873638060/ChiliPlayer/releases/tag/v0.8.7) · [更新日志](更新日志.md)
 
-当前版本 **0.8.7**（versionCode 40），最低支持 Android 6.0（API 23）。安装包为 1,316,699 字节，同时支持 ARM32 和 ARM64。应用名默认显示「轻椒音乐」，英语系统显示「ChiliPlayer」。
+当前正式版本 **0.8.7**（versionCode 40），最低支持 Android 6.0（API 23）。安装包为 1,316,699 字节，同时支持 ARM32 和 ARM64。应用名默认显示「轻椒音乐」，英语系统显示「ChiliPlayer」。
 
 第一次打开，点「扫描音乐」选择要导入的文件夹。如果设备缺少系统文件夹选择器，会打开应用内的目录选择弹窗。有自己的 Subsonic 或 OpenSubsonic 服务器，也可以在应用里添加。应用会记住曲库、队列和播放进度，遇到播放问题时可以从设置里导出日志。
 
@@ -60,7 +66,7 @@ ARM64 已做静态库检查，尚未在 ARM64 真机运行；实体红外遥控�
 
 当前活动源码位于 `app/`；`car/` 是保留的历史系统版源码。每次构建前先核对 [版本配置](app/version.json)、[更新日志](更新日志.md) 和最新 Release，避免使用旧对话中的版本。
 
-准备 Android SDK Platform 36、Build Tools 35.0.0 和 Android Studio 自带的 JBR，按实际安装位置调整 `app/build.ps1` 中的 SDK/JDK 路径，在项目根目录运行：
+准备 Android SDK Platform 36、Build Tools 35.0.0、Android Studio 自带的 JBR 和 [Rust 与 NDK 工具链](app/rust/README.md)。按实际安装位置调整 `app/build.ps1` 中的 SDK/JDK 路径，在项目根目录运行以下命令。
 
 ```powershell
 .\app\build.ps1 -SigningKey <原签名文件路径>

@@ -362,7 +362,7 @@ public final class Home extends Activity {
     String trackKey(Track t){return t.get("server")+"\n"+t.id();}
     void syncSelectionScope(){String key=page+"|"+category+"|"+group+"|"+query+"|"+serverSearch;if(!key.equals(selectionScope)){selectionScope=key;selecting=false;chosen.clear();}}
     ArrayList<Track> selectedTracks(List<Track> tracks){ArrayList<Track> result=new ArrayList<>();for(Track t:tracks)if(!selecting||chosen.contains(trackKey(t)))result.add(t);return result;}
-    void shuffleTracks(List<Track> tracks){ArrayList<Track> scope=selectedTracks(tracks);if(deck==null||scope.isEmpty())return;deck.mode=1;selecting=false;chosen.clear();deck.replace(scope,new Random().nextInt(scope.size()));go("播放");}
+    void shuffleTracks(List<Track> tracks){ArrayList<Track> scope=selectedTracks(tracks);if(deck==null||scope.isEmpty())return;selecting=false;chosen.clear();deck.shuffle(scope);go("播放");}
     void songTools(String heading,List<Track> tracks,boolean online){
         syncSelectionScope();
         TextView title=label(heading,26,INK);

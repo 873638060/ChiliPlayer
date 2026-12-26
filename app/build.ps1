@@ -20,6 +20,8 @@ foreach($abi in $abis){foreach($library in $libraries){
 }}
 $out=Join-Path $project "dist/ChiliPlayer-$($version.name).apk"
 if(Test-Path -LiteralPath $out){throw "Version output already exists: $out"}
+& "$PSScriptRoot/rust/build.ps1"
+if($LASTEXITCODE){throw 'Rust build failed'}
 $candidate=Join-Path $work 'signed-candidate.apk'
 function run([string]$program,[string[]]$arguments){& $program @arguments;if($LASTEXITCODE){throw "$program failed ($LASTEXITCODE)"}}
 New-Item -Type Directory -Force "$work/classes","$work/gen","$work/dex","$project/dist" | Out-Null
@@ -39,6 +41,9 @@ $zip=[IO.Compression.ZipFile]::Open("$work/base.apk",'Update')
 try{
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$work/dex/classes.dex",'classes.dex') | Out-Null
     foreach($abi in $abis){foreach($library in $libraries){[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$PSScriptRoot/native/$abi/$library","lib/$abi/$library") | Out-Null}}
+    foreach($abi in $abis){
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$work/rust-libs/$abi/libchili_core.so","lib/$abi/libchili_core.so") | Out-Null
+    }
 }finally{$zip.Dispose()}
 run "$toolsDir/zipalign.exe" @('-f','4',"$work/base.apk","$work/aligned.apk")
 run "$jdk/bin/java.exe" @('-jar',"$toolsDir/lib/apksigner.jar",'sign','--ks',$SigningKey,'--ks-pass','pass:android','--v4-signing-enabled','false','--out',$candidate,"$work/aligned.apk")

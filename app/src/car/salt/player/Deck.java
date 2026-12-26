@@ -94,6 +94,11 @@ public final class Deck extends Service {
     private final Runnable retryArtwork=()->{if(!destroyed && want)updateArtwork(current());};
     Runnable change;
     private final Random random=new Random();
+    private final RustBridge rust=new RustBridge(this::playbackEvent);
+    private String observedRevision;
+    private int[] observedOrder;
+    private int observedIndex,observedMode;
+    private boolean observedPending;
     private boolean checkpointScheduled;
     private final Runnable checkpoint=()->{
         checkpointScheduled=false;
@@ -140,6 +145,8 @@ public final class Deck extends Service {
     private void closeSession(String reason){
         if(closed)return;
         closed=true;
+        rust.close();
+        observedOrder=null;
         playbackEvent("播放服务结束，原因="+reason+"，会话="+serviceId+"，进度="+mark+" ms");
         if(serviceId.equals(prefs().getString("serviceId","")))
             prefs().edit().remove("serviceId").remove("serviceDucked").commit();
@@ -261,6 +268,11 @@ public final class Deck extends Service {
         if(mode!=2)resetOrder(mode==1,index);
         mark=position();saveList();state();
     }
+    void shuffle(List<Track> tracks){
+        if(!restored||tracks.isEmpty())return;
+        mode=1;
+        replace(tracks,random.nextInt(tracks.size()));
+    }
     void replace(List<Track> tracks,int selected){
         if(tracks.isEmpty()||!restored)return;
         release();queue.clear();queue.addAll(tracks);explicitNext.clear();history.clear();
@@ -321,13 +333,31 @@ public final class Deck extends Service {
         if(!explicitNext.isEmpty()){placePending();saveList();}else saveMark();
         resumeTrack(trigger);
     }
-    int nextIndex(){
-        int pos=cursor();
+    int nextIndex(){return nextIndex(cursor(),false);}
+    private int nextIndex(int pos,boolean finished){
         if(pos<0)return -1;
+        if(finished&&mode==2&&explicitNext.isEmpty())return index;
         if(pos+1<order.size())return order.get(pos+1);
         // Stable round boundary preview, including across process restarts.
         if(mode==1&&pos>0)return order.get(new Random(revision.hashCode()).nextInt(pos));
         return order.get(0);
+    }
+    // Observe completed changes only. A progress update never copies the queue.
+    private void compareQueue(){
+        if(!restored||destroyed||!rust.enabled()||order.size()!=queue.size()||order.size()>1_000_000)return;
+        boolean pending=!explicitNext.isEmpty();
+        if(observedOrder==null||observedOrder.length!=order.size()||!revision.equals(observedRevision)){
+            int[] copy=new int[order.size()];
+            for(int i=0;i<copy.length;i++)copy[i]=order.get(i);
+            observedOrder=copy;
+            observedRevision=revision;
+        }else if(index==observedIndex&&mode==observedMode&&pending==observedPending)return;
+        observedIndex=index;
+        observedMode=mode;
+        observedPending=pending;
+        int pos=order.indexOf(index);
+        rust.compare(index,mode,pending,revision.hashCode(),observedOrder,
+                pos,nextIndex(pos,false),nextIndex(pos,true));
     }
     void step(int delta,boolean finished){
         if(!restored||queue.isEmpty())return;
@@ -339,7 +369,7 @@ public final class Deck extends Service {
             }
             activate(previous,"手动切歌");return;
         }
-        int next=finished&&mode==2&&explicitNext.isEmpty()?index:nextIndex();
+        int next=nextIndex(pos,finished);
         if(mode==1&&pos==order.size()-1&&order.size()>1){
             resetOrder(true,next);
             history.addLast(index);while(history.size()>256)history.removeFirst();
@@ -756,6 +786,7 @@ public final class Deck extends Service {
     }
     void state(){
         scheduleCheckpoint();
+        compareQueue();
         Track t=current();
         long actions=PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_SKIP_TO_NEXT|PlaybackState.ACTION_SKIP_TO_PREVIOUS|PlaybackState.ACTION_SEEK_TO;
         int s=t==null?PlaybackState.STATE_STOPPED:playing()?PlaybackState.STATE_PLAYING:want&&!focusPaused?PlaybackState.STATE_BUFFERING:PlaybackState.STATE_PAUSED;
@@ -840,7 +871,11 @@ public final class Deck extends Service {
     }
     @Override public void onTrimMemory(int level){
         super.onTrimMemory(level);
-        if(level>=ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)playbackEvent("系统内存紧张，trim="+level+"，播放中="+playing()+"，降音="+ducked);
+        if(level>=ComponentCallbacks2.TRIM_MEMORY_BACKGROUND){
+            playbackEvent("后台内存回收提示，trim="+level+"，播放中="+playing()+"，降音="+ducked);
+        }else if(level>=ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW&&level<ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN){
+            playbackEvent("系统内存紧张，trim="+level+"，播放中="+playing()+"，降音="+ducked);
+        }
     }
     @Override public void onLowMemory(){
         super.onLowMemory();

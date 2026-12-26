@@ -1,4 +1,9 @@
-轻椒音乐 / ChiliPlayer 0.8.7
+轻椒音乐 / ChiliPlayer 0.8.8（41）开发中
+Rust 队列对照的工具链、验证方式和后续迁移条件见 rust/README.md。
+开发包 dist/ChiliPlayer-0.8.8.apk 共 1,607,746 字节，SHA256 为 660ccd96d8bf8c8c80112cb1cea6d4cb3503c14c8e20c5d02bb958378308384e。
+11 项 Rust 测试、6,301 组桌面 JNI 对照和 178 项 Android 离线回归通过。已核验原签名、ZIP 对齐与 14 个原生库。证据在本地 build/review-0.8.8/。未安装到手机或车机，设备加载与播放性能待验证。未发布新版 Release。
+
+正式版 0.8.7
 当前唯一活动源码目录：app/。统一ARM32＋ARM64，无独立系统/软解版本线。
 
 安装包与校验文件见 https://github.com/873638060/ChiliPlayer/releases/tag/v0.8.7。
