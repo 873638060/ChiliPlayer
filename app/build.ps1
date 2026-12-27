@@ -20,6 +20,8 @@ foreach($abi in $abis){foreach($library in $libraries){
 }}
 $out=Join-Path $project "dist/ChiliPlayer-$($version.name).apk"
 if(Test-Path -LiteralPath $out){throw "Version output already exists: $out"}
+& "$PSScriptRoot/rust/build.ps1"
+if($LASTEXITCODE){throw 'Rust build failed'}
 $candidate=Join-Path $work 'signed-candidate.apk'
 function run([string]$program,[string[]]$arguments){& $program @arguments;if($LASTEXITCODE){throw "$program failed ($LASTEXITCODE)"}}
 New-Item -Type Directory -Force "$work/classes","$work/gen","$work/dex","$project/dist" | Out-Null
@@ -30,15 +32,24 @@ if(!$SigningKey){
 if(!(Test-Path -LiteralPath $SigningKey)){throw 'Original signing key is required to create an upgrade-compatible APK; provide -SigningKey or build/chiliplayer/signing.p12'}
 Get-ChildItem -LiteralPath "$work/classes" -Filter '*.class' -Recurse -File | ForEach-Object {Remove-Item -LiteralPath $_.FullName}
 run "$toolsDir/aapt.exe" @('package','-f','-m','--version-code',"$($version.code)",'--version-name',$version.name,'-J',"$work/gen",'-M',"$PSScriptRoot/AndroidManifest.xml",'-S',"$PSScriptRoot/res",'-A',"$PSScriptRoot/assets",'-I',$android,'-F',"$work/base.apk")
-$java=@(Get-ChildItem "$PSScriptRoot/src","$PSScriptRoot/vendor","$work/gen" -Filter '*.java' -Recurse -File | ForEach-Object FullName)
+. "$PSScriptRoot/kotlin.ps1"
+if (Get-ChildItem "$PSScriptRoot/src" -Filter '*.java' -Recurse -File) { throw 'Application sources must be Kotlin or Rust' }
+$java=@(Get-ChildItem "$PSScriptRoot/vendor","$work/gen" -Filter '*.java' -Recurse -File | ForEach-Object FullName)
 run "$jdk/bin/javac.exe" (@('-encoding','UTF-8','-source','8','-target','8','-bootclasspath',"$toolsDir/core-lambda-stubs.jar;$android",'-d',"$work/classes")+$java)
+$sources=@(Get-ChildItem "$PSScriptRoot/src" -Filter '*.kt' -Recurse -File | ForEach-Object FullName)
+Invoke-KotlinCompile $jdk "$work/classes" $sources $android
 run "$jdk/bin/jar.exe" @('cf',"$work/code.jar",'-C',"$work/classes",'.')
-run "$jdk/bin/java.exe" @('-cp',"$toolsDir/lib/d8.jar",'com.android.tools.r8.D8','--min-api','23','--lib',$android,'--output',"$work/dex","$work/code.jar")
+$stdlib="$(Get-KotlinHome)/lib/kotlin-stdlib.jar"
+run "$jdk/bin/java.exe" @('-cp',"$toolsDir/lib/d8.jar",'com.android.tools.r8.R8','--no-data-resources','--min-api','23','--lib',$android,'--pg-conf',"$PSScriptRoot/kotlin.pro",'--output',"$work/dex","$work/code.jar",$stdlib)
+if (@(Get-ChildItem "$work/dex" -File -Filter 'classes*.dex').Count -ne 1) { throw 'Expected exactly one dex file' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip=[IO.Compression.ZipFile]::Open("$work/base.apk",'Update')
 try{
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$work/dex/classes.dex",'classes.dex') | Out-Null
     foreach($abi in $abis){foreach($library in $libraries){[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$PSScriptRoot/native/$abi/$library","lib/$abi/$library") | Out-Null}}
+    foreach($abi in $abis){
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$work/rust-libs/$abi/libchili_core.so","lib/$abi/libchili_core.so") | Out-Null
+    }
 }finally{$zip.Dispose()}
 run "$toolsDir/zipalign.exe" @('-f','4',"$work/base.apk","$work/aligned.apk")
 run "$jdk/bin/java.exe" @('-jar',"$toolsDir/lib/apksigner.jar",'sign','--ks',$SigningKey,'--ks-pass','pass:android','--v4-signing-enabled','false','--out',$candidate,"$work/aligned.apk")

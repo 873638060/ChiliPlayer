@@ -23,3 +23,14 @@ __pycache__/
 /app/tests/classes/
 /app/tests/dex/
 /app/tests/code.jar
+/app/tests/verification-*/
+/app/rust/target/
+/*.flac
+/*.mp3
+/*.wav
+/*.m4a
+/*.ape
+/*.ogg
+/*.本地历史.md
+/app/*.本地历史.txt
+/*重构方案与实施计划.md
