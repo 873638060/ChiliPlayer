@@ -3,7 +3,8 @@ param(
     [string]$Jdk = 'C:/Program Files/Android/Android Studio/jbr',
     [string]$Sdk = "$HOME/AppData/Local/Android/Sdk",
     [string]$GradleCache = "$HOME/.gradle/caches/modules-2/files-2.1",
-    [string]$MavenRepo = "$HOME/.m2/repository"
+    [string]$MavenRepo = "$HOME/.m2/repository",
+    [switch]$Native
 )
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path "$PSScriptRoot/../../..").Path.Replace('\','/')
@@ -15,6 +16,13 @@ foreach ($file in @($apk, "$production/car/salt/player/Deck.class", $android, "$
     if (!(Test-Path -LiteralPath $file)) { throw "Missing build output or tool: $file" }
 }
 $work = "$project/build/robolectric"
+if ($Native) {
+    $work += '-native'
+    $nativeDir = "$project/build/chiliplayer/cargo-target/debug"
+    if (!(Test-Path -LiteralPath "$nativeDir/chili_core.dll")) {
+        throw 'Run app/rust/build.ps1 -HostTests first to build the desktop JNI library.'
+    }
+}
 $classes = (New-Item -ItemType Directory -Force "$work/classes").FullName
 $meta = (New-Item -ItemType Directory -Force "$classes/com/android/tools").FullName
 $runtime = (New-Item -ItemType Directory -Force "$work/runtime").FullName
@@ -73,14 +81,30 @@ Write-TestProperties "$meta/test_config.properties" @(
     "android_resource_apk=$apk", "android_merged_manifest=$project/app/AndroidManifest.xml",
     "android_custom_package=car.salt.player", "android_merged_assets=$project/app/assets")
 
-$tests = @('FolderGrantTest','QueueRestoreTest','QueueFallbackTest','PlaybackInterruptionTest','SoftPlayerEndTest')
+$tests = if ($Native) {
+    # Reuse the audio and journal shadows, but never run missing-library tests here.
+    @('QueueFallbackTest','QueueNativeTest')
+} else {
+    @('FolderGrantTest','QueueRestoreTest','QueueFallbackTest','PlaybackInterruptionTest','SoftPlayerEndTest','QueueStrategyTest')
+}
 $sources = @($tests | ForEach-Object { "$PSScriptRoot/$_.java" })
-$names = @($tests | ForEach-Object { "car.salt.player.$_" })
 $cp = (@($production,$classes) + $deps) -join ';'
 & "$Jdk/bin/javac.exe" -encoding UTF-8 -cp "$cp;$android" -d $classes @sources
 if ($LASTEXITCODE) { throw 'Test compilation failed' }
-# QueueFallbackTest intentionally exercises the real missing-library path.
-& "$Jdk/bin/java.exe" '--enable-native-access=ALL-UNNAMED' '-XX:TieredStopAtLevel=1' "-Duser.home=$runtime" "-Djava.io.tmpdir=$runtime" `
-    "-Djava.library.path=$work/no-library" "-Drobolectric-deps.properties=$map" '-Drobolectric.offline=true' `
-    '-Dfile.encoding=UTF-8' -cp "$cp;$($frameworks[-1])" org.junit.runner.JUnitCore @names
-if ($LASTEXITCODE) { throw "Offline regression failed ($LASTEXITCODE)" }
+function Invoke-QueueRegression([string]$LibraryPath, [string[]]$TestClasses) {
+    & "$Jdk/bin/java.exe" '--enable-native-access=ALL-UNNAMED' '-XX:TieredStopAtLevel=1' "-Duser.home=$runtime" "-Djava.io.tmpdir=$runtime" `
+        "-Djava.library.path=$LibraryPath" "-Drobolectric-deps.properties=$map" '-Drobolectric.offline=true' `
+        '-Dfile.encoding=UTF-8' -cp "$cp;$($frameworks[-1])" org.junit.runner.JUnitCore @TestClasses |
+        Tee-Object -Variable results
+    if ($LASTEXITCODE) { throw "Offline regression failed ($LASTEXITCODE)" }
+    if (!($results -match '^OK \([1-9][0-9]* tests?\)')) { throw "No completed tests for $TestClasses" }
+}
+if ($Native) {
+    # JNI libraries belong to a class loader. Each Robolectric SDK gets a fresh JVM.
+    foreach ($api in @(23,28)) {
+        "Running desktop JNI with Robolectric API $api"
+        Invoke-QueueRegression $nativeDir ('car.salt.player.QueueNativeTest$Api' + $api)
+    }
+} else {
+    Invoke-QueueRegression "$work/no-library" @($tests | ForEach-Object { "car.salt.player.$_" })
+}

@@ -49,15 +49,19 @@ public class QueueFallbackTest {
     public static class Audio {
         @RealObject private SoftPlayer player;
         private SoftPlayer.Prepared prepared;
+        private SoftPlayer.Complete complete;
         private String id;
         private int position;
         private boolean playing;
         static String started;
+        static Audio current;
         @Implementation protected static void warmup(Context context){}
-        @Implementation protected void __constructor__(Context context){}
+        @Implementation protected void __constructor__(Context context){current=this;}
         @Implementation protected void setWakeMode(Context context,int mode){}
         @Implementation protected void setDataSource(Context context,Uri uri){id=uri.toString();}
         @Implementation protected void setOnPreparedListener(SoftPlayer.Prepared listener){prepared=listener;}
+        @Implementation protected void setOnCompletionListener(SoftPlayer.Complete listener){complete=listener;}
+        void finish(){position=30000;playing=false;complete.run(player);}
         @Implementation protected void prepareAsync(){new Handler(Looper.getMainLooper()).post(()->prepared.run(player));}
         @Implementation protected void setGain(double gain){}
         @Implementation protected boolean setDucking(boolean duck){return true;}

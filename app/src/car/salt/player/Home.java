@@ -1003,6 +1003,7 @@ public final class Home extends Activity {
         });
         Space gap=new Space(this);cards.addView(gap,new LinearLayout.LayoutParams(1,dp(12)));
         LinearLayout logTools=row();logTools.setBackground(shape(surface,12));cards.addView(logTools);logTools.setMinimumHeight(dp(60));TextView title=label("运行日志",18,INK);pad(title,12,0);fill(logTools,title);
+        title.setOnLongClickListener(v->{queueStrategyDialog();return true;});
         action(logTools,logsExpanded?"收起":"查看",()->{logsExpanded=!logsExpanded;render();});
         if(logsExpanded)action(logTools,"刷新",this::render);
         action(logTools,"导出日志",this::pickLogDestination);
@@ -1016,6 +1017,26 @@ public final class Home extends Activity {
             for(int n=0;n<120 && start>0;n++){start=text.lastIndexOf('\n',start-2)+1;}
             preview.setText(text.substring(start));scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN));
         }));
+    }
+    private void queueStrategyDialog(){
+        SharedPreferences prefs=getSharedPreferences("deck",MODE_PRIVATE);
+        String[] modes={QueueStrategy.COMPARE,QueueStrategy.TRIAL,QueueStrategy.JAVA};
+        String[] labels=new String[modes.length];
+        String configured=QueueStrategy.configured(prefs);
+        int selected=0;
+        for(int i=0;i<modes.length;i++){
+            labels[i]=QueueStrategy.label(modes[i]);
+            if(configured.equals(modes[i]))selected=i;
+        }
+        new AlertDialog.Builder(this).setTitle("队列策略 · 下次播放服务启动时生效")
+                .setSingleChoiceItems(labels,selected,null)
+                .setNegativeButton("取消",null)
+                .setPositiveButton("保存",(dialog,button)->{
+                    int which=((AlertDialog)dialog).getListView().getCheckedItemPosition();
+                    if(which<0||which>=modes.length)return;
+                    prefs.edit().putString(QueueStrategy.KEY,modes[which]).apply();
+                    toast("已保存，下次播放服务启动时生效");
+                }).show();
     }
     void pickLogDestination(){
         String stamp=new java.text.SimpleDateFormat("yyyyMMdd-HHmmss",Locale.US).format(new Date());

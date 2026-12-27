@@ -108,6 +108,10 @@ public final class Deck extends Service {
     private int[] observedOrder;
     private int observedIndex,observedMode;
     private boolean observedPending;
+    private String strategy=QueueStrategy.COMPARE;
+    private RustBridge.NextChoice nextChoice;
+    private int rustUses;
+    private boolean loggedManual,loggedNatural,loggedMiss;
     private boolean checkpointScheduled;
     private final Runnable checkpoint=()->{
         checkpointScheduled=false;
@@ -155,6 +159,7 @@ public final class Deck extends Service {
         if(closed)return;
         closed=true;
         rust.close();
+        nextChoice=null;
         observedOrder=null;
         playbackEvent("播放服务结束，原因="+reason+"，会话="+serviceId+"，进度="+mark+" ms");
         if(serviceId.equals(prefs().getString("serviceId","")))
@@ -173,7 +178,10 @@ public final class Deck extends Service {
     }
     public void onCreate(){super.onCreate();
         installCrashLogger(this);
+        strategy=QueueStrategy.consume(prefs());
+        if(QueueStrategy.JAVA.equals(strategy))rust.close();
         openSession();
+        playbackEvent("队列策略："+QueueStrategy.label(strategy));
         audioManager=(AudioManager)getSystemService(AUDIO_SERVICE);
         registerReceiver(noisy,new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
         registerReceiver(shutdown,new IntentFilter(Intent.ACTION_SHUTDOWN));
@@ -243,13 +251,18 @@ public final class Deck extends Service {
             }
         });
     }
-    void saveList(){revision=UUID.randomUUID().toString();persist(true);}
+    private void invalidateOrder(){
+        observedOrder=null;
+        nextChoice=null;
+    }
+    void saveList(){invalidateOrder();revision=UUID.randomUUID().toString();persist(true);}
     // queue stays in source order. All navigation and display use these source indices.
     final ArrayList<Integer> order=new ArrayList<>();
     private void resetOrder(boolean shuffle,int first){
         resetOrder(shuffle,first,random);
     }
     private void resetOrder(boolean shuffle,int first,Random generator){
+        invalidateOrder();
         order.clear();
         for(int i=0;i<queue.size();i++)order.add(i);
         if(shuffle&&!order.isEmpty()){
@@ -265,6 +278,7 @@ public final class Deck extends Service {
         order.addAll(order.indexOf(index)+1,explicitNext);
     }
     void restoreOrder(JSONArray saved){
+        invalidateOrder();
         order.clear();
         if(saved!=null&&saved.length()==queue.size()){
             boolean[] seen=new boolean[queue.size()];
@@ -399,7 +413,10 @@ public final class Deck extends Service {
     // A progress update never copies the queue. Restore checks the normalized
     // state after Java has read and reconciled its two persisted records.
     private void compareQueue(RustBridge.Step step){
-        if(!restored||destroyed||!rust.enabled()||order.size()!=queue.size()||order.size()>1_000_000)return;
+        if(!restored||destroyed||!rust.enabled()||order.size()!=queue.size()||order.size()>1_000_000){
+            nextChoice=null;
+            return;
+        }
         if(step==null&&observedOrder==null&&!order.isEmpty())step=beforeEdit(RustBridge.RESTORE,0);
         boolean pending=!explicitNext.isEmpty();
         if(observedOrder==null||observedOrder.length!=order.size()||!revision.equals(observedRevision)){
@@ -412,9 +429,41 @@ public final class Deck extends Service {
         observedMode=mode;
         observedPending=pending;
         int pos=order.indexOf(index);
-        rust.compare(index,mode,pending,revision.hashCode(),observedOrder,
-                pos,nextIndex(pos,false),nextIndex(pos,true),step,
-                step==null?null:RustBridge.snapshot(index,mode,order,explicitNext,history));
+        int manual=nextIndex(pos,false),natural=nextIndex(pos,true);
+        int[] after=step==null?null:RustBridge.snapshot(index,mode,order,explicitNext,history);
+        if(QueueStrategy.TRIAL.equals(strategy)&&after!=null&&pos>=0){
+            nextChoice=rust.compareForUse(revision,index,mode,pending,observedOrder,
+                    pos,manual,natural,step,after);
+        }else{
+            nextChoice=null;
+            rust.compare(index,mode,pending,revision.hashCode(),observedOrder,
+                    pos,manual,natural,step,after);
+        }
+    }
+    String queueStrategy(){return strategy;}
+    int rustNextUses(){return rustUses;}
+    boolean hasRustNext(){return verifiedNext(order.indexOf(index),false)>=0;}
+    private int verifiedNext(int pos,boolean finished){
+        if(!QueueStrategy.TRIAL.equals(strategy)||closed||destroyed||nextChoice==null
+                ||observedOrder==null||observedOrder.length!=order.size()||order.size()!=queue.size())return -1;
+        return rust.verifiedNext(nextChoice,revision,index,mode,!explicitNext.isEmpty(),observedOrder,pos,finished);
+    }
+    private int chooseNext(int pos,boolean finished){
+        if(!QueueStrategy.TRIAL.equals(strategy))return nextIndex(pos,finished);
+        int next=verifiedNext(pos,finished);
+        if(next<0){
+            if(!loggedMiss){
+                loggedMiss=true;
+                playbackEvent("下一首由 Java 计算，"+(rust.enabled()?"当前队列尚无已核对结果":"Rust 已停用"));
+            }
+            return nextIndex(pos,finished);
+        }
+        rustUses++;
+        if(finished?!loggedNatural:!loggedManual){
+            playbackEvent("已采用 Rust 下一首，触发="+(finished?"自动续播":"手动切歌"));
+            if(finished)loggedNatural=true;else loggedManual=true;
+        }
+        return next;
     }
     void step(int delta,boolean finished){
         if(closed||destroyed||!restored||queue.isEmpty())return;
@@ -427,7 +476,7 @@ public final class Deck extends Service {
             }
             activate(previous,"手动切歌",step);return;
         }
-        int next=nextIndex(pos,finished);
+        int next=chooseNext(pos,finished);
         if(mode==1&&pos==order.size()-1&&order.size()>1){
             // The previous revision picks the first track. The new seed orders the rest.
             long seed=random.nextLong();

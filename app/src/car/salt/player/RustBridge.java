@@ -8,7 +8,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Read-only playback diagnostics. Neither the worker nor native code owns playback. */
+/** Background checks and optional verified next-track choices. No playback or storage commands. */
 final class RustBridge {
     interface Reporter { void log(String message); }
     interface Marker { File file() throws Exception; }
@@ -90,6 +90,25 @@ final class RustBridge {
     private int confirmedOps, confirmedEnds;
     private static final String[] END_NAMES={"忽略","续播","检查来源","保留进度"};
 
+    // Owned by one submission. The worker cannot overwrite a newer request with a late result.
+    static final class NextChoice {
+        private final String revision;
+        private final int index, mode, cursor;
+        private final boolean pending;
+        private final int[] order;
+        private volatile int[] approved;
+
+        private NextChoice(String revision,int index,int mode,boolean pending,int[] order,int cursor) {
+            this.revision=revision;
+            this.index=index;
+            this.mode=mode;
+            this.pending=pending;
+            this.order=order;
+            this.cursor=cursor;
+        }
+    }
+    private volatile NextChoice latest;
+
     RustBridge(Reporter reporter) {
         this(reporter,null);
     }
@@ -166,6 +185,33 @@ final class RustBridge {
 
     void compare(int index, int mode, boolean pendingFlag, int revisionHash, int[] order,
                  int cursor, int manual, int natural, Step step, int[] after) {
+        latest=null;
+        compare(index,mode,pendingFlag,revisionHash,order,cursor,manual,natural,step,after,null);
+    }
+
+    NextChoice compareForUse(String revision,int index,int mode,boolean pending,int[] order,
+                             int cursor,int manual,int natural,Step step,int[] after) {
+        NextChoice choice=new NextChoice(revision,index,mode,pending,order,cursor);
+        latest=choice;
+        compare(index,mode,pending,revision.hashCode(),order,cursor,manual,natural,step,after,choice);
+        return choice;
+    }
+
+    // The playback thread never waits for a worker, loads a library or reads a marker.
+    int verifiedNext(NextChoice choice,String revision,int index,int mode,boolean pending,
+                     int[] order,int cursor,boolean finished) {
+        if (choice==null || disabled || choice!=latest || choice.order!=order
+                || choice.index!=index || choice.mode!=mode || choice.pending!=pending
+                || choice.cursor!=cursor || !choice.revision.equals(revision)) return -1;
+        int[] result=choice.approved;
+        if (result==null || result[0]!=cursor || cursor<0 || cursor>=order.length
+                || order[cursor]!=index) return -1;
+        int next=result[finished?2:1];
+        return next>=0 && next<order.length && !disabled && choice==latest ? next : -1;
+    }
+
+    private void compare(int index,int mode,boolean pendingFlag,int revisionHash,int[] order,
+                         int cursor,int manual,int natural,Step step,int[] after,NextChoice choice) {
         if (disabled) return;
         submit(() -> {
             int[] expected = {cursor, manual, natural};
@@ -196,9 +242,12 @@ final class RustBridge {
                     }
                     disable("Rust 队列变更不一致，已停用对照，操作="+name
                             +"，条数="+order.length+(replay==null?"，输入被拒绝":"，差异位置="+at));
-                } else if ((confirmedOps & (1 << step.op))==0) {
-                    confirmedOps |= 1 << step.op;
-                    reporter.log("Rust 队列变更一致，操作="+name+"，条数="+order.length);
+                } else {
+                    if (choice!=null && choice==latest && !disabled) choice.approved=actual;
+                    if ((confirmedOps & (1 << step.op))==0) {
+                        confirmedOps |= 1 << step.op;
+                        reporter.log("Rust 队列变更一致，操作="+name+"，条数="+order.length);
+                    }
                 }
             }
         });
@@ -207,11 +256,13 @@ final class RustBridge {
     private void disable(String reason) {
         if (disabled) return;
         disabled = true;
+        latest=null;
         reporter.log(reason);
     }
 
     void close() {
         disabled = true;
+        latest=null;
         worker.shutdownNow();
     }
 }

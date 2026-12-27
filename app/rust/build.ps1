@@ -31,8 +31,9 @@ try {
             "$root/app/src/car/salt/player/RustBridge.java","$root/app/src/car/salt/player/PlaybackEnd.java",
             "$PSScriptRoot/tests/QueueBridgeCheck.java",
             "$PSScriptRoot/tests/QueueFaultCheck.java","$PSScriptRoot/tests/QueueExitCheck.java",
-            "$PSScriptRoot/tests/QueueSoakCheck.java")
+            "$PSScriptRoot/tests/QueueSoakCheck.java","$PSScriptRoot/tests/NextChoiceCheck.java")
         Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueBridgeCheck')
+        Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.NextChoiceCheck')
         $markers = (New-Item -ItemType Directory -Path (Join-Path $classes ([guid]::NewGuid().ToString('N')))).FullName
         Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xmx96m','-Xcheck:jni',
             "-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueSoakCheck',$markers)
