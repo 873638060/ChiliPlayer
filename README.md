@@ -6,7 +6,7 @@
 
 ## 下载与使用
 
-[下载正式版 APK](https://github.com/873638060/ChiliPlayer/releases/latest) · [所有版本与更新说明](https://github.com/873638060/ChiliPlayer/releases) · [开发记录](更新日志.md)
+[下载正式版 APK 和 SHA256 校验文件](https://github.com/873638060/ChiliPlayer/releases/latest) · [所有版本与更新说明](https://github.com/873638060/ChiliPlayer/releases) · [开发记录](更新日志.md)
 
 支持 Android 6.0（API 23）及以上的 ARM32 和 ARM64 设备。发行包沿用包名 `car.salt.player` 和原签名。应用名默认显示「轻椒音乐」，英语系统显示「ChiliPlayer」。
 
