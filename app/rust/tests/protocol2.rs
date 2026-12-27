@@ -6,5 +6,5 @@ pub extern "system" fn Java_car_salt_player_RustBridge_protocolVersion(
     _: *mut c_void,
     _: *mut c_void,
 ) -> i32 {
-    2
+    if cfg!(protocol4) { 4 } else { 2 }
 }

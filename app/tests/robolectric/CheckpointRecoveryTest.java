@@ -46,8 +46,7 @@ public class CheckpointRecoveryTest {
     @Before public void setup(){
         Context app=RuntimeEnvironment.getApplication();
         dir=app.getFilesDir();
-        assertTrue(app.getSharedPreferences("deck",0).edit()
-                .putString(QueueStrategy.KEY,QueueStrategy.JAVA).commit());
+        assertFalse(app.getSharedPreferences("deck",0).contains(QueueStrategy.KEY));
     }
 
     private JSONObject snapshot()throws Exception{
@@ -88,6 +87,7 @@ public class CheckpointRecoveryTest {
     private void start()throws Exception{
         service=Robolectric.buildService(Deck.class).create();
         deck=service.get();
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
         for(int i=0;i<1000;i++){
             shadowOf(Looper.getMainLooper()).idle();
             if(deck.restored)return;

@@ -1,4 +1,18 @@
-轻椒音乐 / ChiliPlayer 0.8.14（47）开发中
+轻椒音乐 / ChiliPlayer 0.8.16（49）开发中
+Rust 默认计算上一首、手动下一首和自然续播的目标曲目。Kotlin 管理 Android 界面、音频焦点、BASS 调用、曲尾条件和存档。24 个自有 Android 业务类已全部迁至 Kotlin，app/src 内没有 Java 源文件。厂商 BASS 接口、构建生成的资源类及独立测试仍使用 Java。
+长按「设置与日志」里的「运行日志」标题，可选「Rust 选曲（默认）」或「Rust 对照（诊断）」，下次启动播放服务生效。旧的单次试用随默认策略持续生效。以前明确选择仅用 Java、仅用 Kotlin 或对照的用户会进入诊断模式，仍调用 Rust 校验，但不采用其结果。
+开发包 dist/ChiliPlayer-0.8.16.apk 共 1,697,941 字节，SHA256 为 f71490903195d876726559eac70c28c6e542533082ddbe217374ac685c01260f。保留原签名、包名和 Android 6 最低版本。正式版仍为 0.8.7。
+Android 17 ARM64 手机和 Android 6 ARMv7 模拟器均从 0.8.15 覆盖升级，安装包回读摘要一致。两端都记录了默认策略下实际采用 Rust 的上一首、手动下一首和自动续播。进程重启后保持默认策略，手机恢复至第三首静音样本的 1,505 毫秒，模拟器恢复至《宏愿》的 3,909 毫秒。
+25 项 Rust 测试、298 项 Android 离线回归（含仓库内 120 项）和 26 项桌面 JNI 联测通过。ARMv7 模拟器从 APK 加载 Rust 库，核对 12,601 组导航输入。
+队列超过 8,192 首、结果未就绪或已过期时，Kotlin 立即选曲。原生库异常或结果不一致时，本次服务停用 Rust。实体车机、真实 U 盘拔插、突然断电、长时运行和听感仍待验证。
+本地验证记录见 build/review-0.8.16/验证报告.md。
+
+轻椒音乐 / ChiliPlayer 0.8.15（48）开发记录
+过渡包已将自有 Android 业务层改为 Kotlin。
+开发包 dist/ChiliPlayer-0.8.15.apk 共 1,693,845 字节，SHA256 为 30d17c4c2a86074b5c13bb317d23e0cb6819f1816165c66195341dd7d242af6e。原签名和 14 个原生库与 0.8.14 相同。
+Android 17 ARM64 手机和 Android 6 ARMv7 模拟器均从 0.8.14 覆盖升级，安装文件摘要一致。手机一次试用期间手动切歌和自然续播均使用 Rust，3 首静音样本有 PCM 回调。重启恢复到第三首 5,595 毫秒，策略回到 Kotlin 选曲、Rust 对照。模拟器恢复《宏愿》至 189,000 毫秒。23 项 Rust 测试、298 项离线回归（含仓库内 120 项）及 20 项桌面 JNI 联测通过。未验证实体车机和听感。
+
+轻椒音乐 / ChiliPlayer 0.8.14（47）开发记录
 本版处理队列恢复时的播放指令，阻止已关闭服务改写存档，将进度损坏与队列损坏分开处理。保留原有 Rust 试用入口，默认仍由 Java 选曲。
 
 开发包 dist/ChiliPlayer-0.8.14.apk 共 1,640,514 字节，SHA256 为 38c508778879c69a6ebf637f30da9d76a40f6f6ca04f270f61b5ff01bf04687f。原签名、ZIP 对齐及 14 个原生库核对通过。正式版保持 0.8.7。
@@ -65,7 +79,7 @@ Robolectric 离线回归 168 项通过，v1/v2/v3 签名、ZIP 对齐和 12 个�
 
 构建
 在项目根目录运行app/build.ps1，输出dist/ChiliPlayer-<版本号>.apk。
-工具链沿用Android SDK platform36/build-tools35.0.0与Android Studio JBR；其他机器按实际安装位置修改脚本路径。
+构建使用 Android SDK Platform 36、Build Tools 35.0.0、Android Studio JBR、Kotlin 编译器及 Rust Android 工具链。独立 Kotlin 编译器可用 KOTLIN_HOME 指定。入口为 app/build.ps1，详见 app/rust/README.md。
 默认签名文件build/chiliplayer/signing.p12；本机首次构建会从保留的build/car/signing.p12复制原证书。
 也可通过app/build.ps1 -SigningKey <原证书路径>指定。缺少原证书或证书不匹配会停止构建，不自动生成新证书。
 源码包不含签名私钥。原生库与许可证位于native/、licenses/、assets/licenses/NOTICE.txt；这不是纯开源二进制成品。

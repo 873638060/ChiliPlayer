@@ -30,6 +30,7 @@ public final class QueueFaultCheck {
             switch (scenario) {
                 case "missing": expect(events,"UnsatisfiedLinkError"); break;
                 case "protocol2": expect(events,"协议不匹配，版本=2"); break;
+                case "protocol4": expect(events,"协议不匹配，版本=4"); break;
                 case "mismatch":
                     expect(events,"预览一致");
                     expect(events,"变更不一致");

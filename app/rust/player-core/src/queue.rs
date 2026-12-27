@@ -1,4 +1,6 @@
-use super::{targets, validate_order, JavaRandom, QueueError, REPEAT_ONE, SHUFFLE};
+use super::{
+    previous_target, targets, validate_order, JavaRandom, QueueError, REPEAT_ONE, SHUFFLE,
+};
 use std::collections::HashSet;
 
 /// Queue fields after the host has matched the checkpoint's revision.
@@ -255,15 +257,10 @@ impl Queue {
     pub fn previous(&mut self) -> Option<i32> {
         let pos = self.cursor()?;
         let state = &mut self.state;
-        let prev_pos = if pos == 0 {
-            state.order.len() - 1
-        } else {
-            pos - 1
-        };
-        let previous = state.history.pop().unwrap_or(state.order[prev_pos]);
+        let previous = previous_target(&state.order, pos, state.history.pop());
         if state.mode == SHUFFLE
             && previous != state.index
-            && (pos == 0 || state.order[prev_pos] != previous)
+            && (pos == 0 || state.order[pos - 1] != previous)
         {
             let from = state.order.iter().position(|&id| id == previous)?;
             state.order.remove(from);

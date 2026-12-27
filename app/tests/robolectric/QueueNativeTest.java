@@ -30,11 +30,21 @@ import static org.robolectric.Shadows.shadowOf;
 @LooperMode(LooperMode.Mode.PAUSED)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 public abstract class QueueNativeTest {
-    @Config(sdk=23,shadows={QueueFallbackTest.Audio.class,QueueFallbackTest.Events.class})
+    @Config(sdk=23,shadows={QueueFallbackTest.Audio.class,NativeEvents.class})
     public static final class Api23 extends QueueNativeTest { int sdk(){return 23;} }
-    @Config(sdk=28,shadows={QueueFallbackTest.Audio.class,QueueFallbackTest.Events.class})
+    @Config(sdk=28,shadows={QueueFallbackTest.Audio.class,NativeEvents.class})
     public static final class Api28 extends QueueNativeTest { int sdk(){return 28;} }
     abstract int sdk();
+
+    @Implements(Journal.class)
+    public static class NativeEvents {
+        // An asynchronous queue comparison may replace the last log immediately after step().
+        static volatile boolean usedPrevious;
+        @Implementation protected static void event(android.content.Context context,String message){
+            QueueFallbackTest.Events.event(context,message);
+            if(message.contains("已采用 Rust 上一首"))usedPrevious=true;
+        }
+    }
 
     private final List<Track> tracks=new ArrayList<>();
     private ServiceController<Deck> service;
@@ -45,11 +55,14 @@ public abstract class QueueNativeTest {
     @Before public void setUp()throws Exception{
         assertEquals(sdk(),Build.VERSION.SDK_INT);
         prefs=RuntimeEnvironment.getApplication().getSharedPreferences("deck",0);
-        assertTrue(prefs.edit().putString(QueueStrategy.KEY,QueueStrategy.TRIAL).commit());
+        // Exercise the actual first-run default. No opt-in or strategy key is installed.
+        assertFalse(prefs.contains(QueueStrategy.KEY));
         QueueFallbackTest.Events.last=null;
+        NativeEvents.usedPrevious=false;
         QueueFallbackTest.Audio.started=null;
         fillTracks(7);
         start();
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
     }
     private void fillTracks(int size)throws Exception{
         for(int i=tracks.size();i<size;i++)tracks.add(new Track(new JSONObject().put("id","content://native.fixture/"+i)
@@ -62,6 +75,17 @@ public abstract class QueueNativeTest {
         f.setAccessible(true);
         bridge=(RustBridge)f.get(deck);
         until(()->deck.restored);
+    }
+    private void choose(String strategy){
+        assertTrue(prefs.edit().putString(QueueStrategy.KEY,strategy).commit());
+    }
+    private void awaitDiagnosticRestore()throws Exception{
+        assertEquals(QueueStrategy.COMPARE,deck.queueStrategy());
+        until(()->QueueFallbackTest.Events.last!=null &&
+                QueueFallbackTest.Events.last.contains("队列变更一致，操作=恢复"));
+        assertTrue(bridge.enabled());
+        assertFalse(deck.hasRustNext());
+        assertEquals(0,deck.rustNextUses());
     }
     @After public void stop(){if(service!=null)service.destroy();service=null;}
     private void until(BooleanSupplier condition)throws Exception{
@@ -93,13 +117,58 @@ public abstract class QueueNativeTest {
         assertEquals(before+1,deck.rustNextUses());
     }
 
-    @Test public void manualAndAutomaticNextUseVerifiedDecisions()throws Exception{
+    @Test public void manualAndAutomaticNextUseVerifiedDecisionsByDefault()throws Exception{
         prepared(0,0);
         advance(false,1);
         advance(true,2);
         deck.step(-1,false);
         playing(1);
         assertEquals(2,deck.rustNextUses());
+    }
+
+    @Test public void rustPreviousPopsActualHistoryThenWrapsWithoutHistory()throws Exception{
+        prepared(0,0);
+        // Neither history entry is the previous item in the displayed order.
+        deck.select(4);playing(4);
+        deck.select(2);playing(2);
+        assertEquals(Arrays.asList(0,4),new ArrayList<>(deck.history));
+        until(deck::hasRustNext);
+        assertFalse(NativeEvents.usedPrevious);
+        deck.step(-1,false);playing(4);
+        assertTrue("Missing Rust previous-track adoption event",NativeEvents.usedPrevious);
+        assertEquals(Arrays.asList(0),new ArrayList<>(deck.history));
+        until(deck::hasRustNext);
+        deck.step(-1,false);playing(0);
+        assertTrue(deck.history.isEmpty());
+        assertEquals(0,deck.cursor());
+        until(deck::hasRustNext);
+        deck.step(-1,false);playing(tracks.size()-1);
+        assertTrue(deck.history.isEmpty());
+        assertEquals(tracks.size()-1,deck.cursor());
+        assertEquals(0,deck.rustNextUses());
+        assertTrue(bridge.enabled());
+    }
+
+    @Test public void defaultSurvivesRestartAndExplicitRustIsPersistent()throws Exception{
+        prepared(0,0);
+        advance(false,1);
+        deck.pauseTrack();
+        stop();
+        assertFalse(prefs.contains(QueueStrategy.KEY));
+        start();
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
+        advance(true,2);
+        deck.pauseTrack();
+        stop();
+        choose(QueueStrategy.RUST);
+        start();
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
+        advance(false,3);
+        deck.pauseTrack();
+        stop();start();
+        assertEquals(QueueStrategy.RUST,prefs.getString(QueueStrategy.KEY,null));
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
+        advance(true,4);
     }
 
     @Test public void duplicateEndCallbackAdvancesJustOnce()throws Exception{
@@ -116,20 +185,47 @@ public abstract class QueueNativeTest {
         assertTrue(deck.playing());
     }
 
-    @Test public void explicitJavaOnlySkipsAvailableNativeLibrary()throws Exception{
+    @Test public void diagnosticModeComparesButNeverConsumesNativeDecisions()throws Exception{
         prepared(0,0);
-        assertTrue(prefs.edit().putString(QueueStrategy.KEY,QueueStrategy.JAVA).commit());
+        choose(QueueStrategy.COMPARE);
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
         advance(false,1);
         deck.pauseTrack();
-        stop();start();
-        assertEquals(QueueStrategy.JAVA,deck.queueStrategy());
-        assertFalse(bridge.enabled());
-        assertFalse(deck.hasRustNext());
+        stop();
+        QueueFallbackTest.Events.last=null;
+        start();
+        awaitDiagnosticRestore();
         deck.step(1,false);
         playing(2);
+        assertEquals(0,deck.rustNextUses());
         QueueFallbackTest.Audio.current.finish();
         playing(3);
+        assertTrue(bridge.enabled());
+        assertFalse(deck.hasRustNext());
         assertEquals(0,deck.rustNextUses());
+    }
+
+    @Test public void legacyPreferencesSelectComparisonOrPersistentRust()throws Exception{
+        prepared(0,0);
+        deck.pauseTrack();
+        stop();
+        choose("java");
+        QueueFallbackTest.Events.last=null;
+        start();
+        awaitDiagnosticRestore();
+        deck.step(1,false);
+        playing(1);
+        assertEquals(0,deck.rustNextUses());
+        deck.pauseTrack();
+        stop();
+        choose("trial");
+        start();
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
+        advance(true,2);
+        deck.pauseTrack();
+        stop();start();
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
+        advance(false,3);
     }
 
     @Test public void repeatOneHonorsPendingTrackThenRepeats()throws Exception{
@@ -166,12 +262,10 @@ public abstract class QueueNativeTest {
         deck.seek(18091);
         deck.pauseTrack();
         stop();
+        choose(QueueStrategy.COMPARE);
         QueueFallbackTest.Events.last=null;
         start();
-        assertEquals(QueueStrategy.COMPARE,deck.queueStrategy());
-        until(()->QueueFallbackTest.Events.last!=null &&
-                QueueFallbackTest.Events.last.contains("队列变更一致，操作=恢复"));
-        assertFalse(deck.hasRustNext());
+        awaitDiagnosticRestore();
         assertEquals(18091,deck.position());
         assertEquals(revision,deck.revision);
         assertEquals(order,deck.order);
@@ -181,9 +275,9 @@ public abstract class QueueNativeTest {
         assertEquals(0,deck.rustNextUses());
         deck.pauseTrack();
         stop();
-        assertTrue(prefs.edit().putString(QueueStrategy.KEY,QueueStrategy.TRIAL).commit());
+        choose(QueueStrategy.RUST);
         start();
-        assertEquals(QueueStrategy.TRIAL,deck.queueStrategy());
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
         assertEquals(order,deck.order);
         assertEquals(second,deck.index);
         advance(false,first);
@@ -228,7 +322,7 @@ public abstract class QueueNativeTest {
         advance(false,2);
     }
 
-    @Test public void closedBridgeReturnsToJavaAndPersistsCheckpoint()throws Exception{
+    @Test public void closedBridgeFallsBackToKotlinAndRustResumesAfterRestart()throws Exception{
         prepared(0,0);
         advance(false,1);
         until(deck::hasRustNext);
@@ -247,10 +341,9 @@ public abstract class QueueNativeTest {
         assertEquals(2,deck.index);
         assertEquals(order,deck.order);
         assertEquals(Arrays.asList(6),new ArrayList<>(deck.explicitNext));
-        assertEquals(QueueStrategy.COMPARE,prefs.getString(QueueStrategy.KEY,QueueStrategy.COMPARE));
-        deck.step(1,false);
-        playing(6);
+        assertEquals(QueueStrategy.RUST,deck.queueStrategy());
         assertEquals(0,deck.rustNextUses());
+        advance(false,6);
     }
 
     @Test public void realMismatchDisablesEarlierSuccessfulChoice()throws Exception{

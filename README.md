@@ -4,7 +4,27 @@
 
 之所以产生这个项目，是因为想在 Android 6 老车机上听 U 盘里的歌，也能顺手播放自己服务器上的音乐。「轻椒」和「青椒」同音，取的是「轻量版椒盐」的意思。
 
-## 0.8.14 开发中 · versionCode 47
+## 0.8.16 开发中 · versionCode 49
+
+**Rust 播放核心 + Kotlin 安卓层**。Rust 默认计算上一首、手动下一首和自然续播的目标曲目。Kotlin 管理 Android 界面、音频焦点、BASS 调用、曲尾条件和存档。24 个自有 Android 业务类已全部迁至 Kotlin，`app/src` 内没有 Java 源文件。厂商 BASS 接口、构建生成的资源类及独立测试仍使用 Java。
+
+长按「设置与日志」里的「运行日志」标题，可选「Rust 选曲（默认）」或「Rust 对照（诊断）」，下次启动播放服务生效。旧的单次试用随默认策略持续生效。以前明确选择仅用 Java、仅用 Kotlin 或对照的用户会进入诊断模式，仍调用 Rust 校验，但不采用其结果。详见 [Rust 选曲与异常处理](app/rust/README.md)。
+
+开发包 `dist/ChiliPlayer-0.8.16.apk` 共 1,697,941 字节，SHA256 为 `f71490903195d876726559eac70c28c6e542533082ddbe217374ac685c01260f`。保留原签名、包名和 Android 6 最低版本。正式版仍为 0.8.7。
+
+Android 17 ARM64 手机和 Android 6 ARMv7 模拟器均从 0.8.15 覆盖升级，安装包回读摘要一致。两端都记录了默认策略下实际采用 Rust 的上一首、手动下一首和自动续播。进程重启后保持默认策略，手机恢复至第三首静音样本的 1,505 毫秒，模拟器恢复至《宏愿》的 3,909 毫秒。
+
+25 项 Rust 测试、298 项 Android 离线回归（含仓库内 120 项）和 26 项桌面 JNI 联测通过。ARMv7 模拟器从 APK 加载 Rust 库，核对 12,601 组导航输入。本地验证记录见 `build/review-0.8.16/验证报告.md`。队列超过 8,192 首、结果未就绪或已过期时，Kotlin 立即选曲。原生库异常或结果不一致时，本次服务停用 Rust。实体车机、真实 U 盘拔插、突然断电、长时运行和听感仍待验证。
+
+## 0.8.15 开发记录 · versionCode 48
+
+过渡版本将全部 24 个自有 Android 业务类迁到 Kotlin。保留 Rust 队列核心、BASS、原有界面与存档格式。此版本仍需在设置中试用一次 Rust 选曲。
+
+开发包 `dist/ChiliPlayer-0.8.15.apk` 共 1,693,845 字节，SHA256 为 `30d17c4c2a86074b5c13bb317d23e0cb6819f1816165c66195341dd7d242af6e`。原签名和 14 个原生库与 0.8.14 相同。
+
+Android 17 ARM64 手机和 Android 6 ARMv7 模拟器均从 0.8.14 覆盖升级，安装文件摘要一致。手机一次试用期间手动切歌和自然续播均使用 Rust，3 首静音样本有 PCM 回调。重启恢复到第三首 5,595 毫秒，策略回到 Kotlin 选曲、Rust 对照。模拟器恢复《宏愿》至 189,000 毫秒。23 项 Rust 测试、298 项离线回归（含仓库内 120 项）及 20 项桌面 JNI 联测通过。未验证实体车机和听感。
+
+## 0.8.14 开发记录 · versionCode 47
 
 冷启动时先记住播放指令，队列恢复后按顺序处理，只打开最终选中的曲目。关机和服务销毁后不再接受旧指令。进度文件损坏时优先恢复同一队列的有效备份，保留队列中的顺序、插播与历史。
 
@@ -128,7 +148,7 @@ ARM64 已做静态库检查，尚未在 ARM64 真机运行；实体红外遥控�
 
 当前活动源码位于 `app/`；`car/` 是保留的历史系统版源码。每次构建前先核对 [版本配置](app/version.json)、[更新日志](更新日志.md) 和最新 Release，避免使用旧对话中的版本。
 
-准备 Android SDK Platform 36、Build Tools 35.0.0、Android Studio 自带的 JBR 和 [Rust 与 NDK 工具链](app/rust/README.md)。按实际安装位置调整 `app/build.ps1` 中的 SDK/JDK 路径，在项目根目录运行以下命令。
+准备 Android SDK Platform 36、Build Tools 35.0.0、Android Studio 的 JBR、Kotlin 编译器和 [Rust 与 NDK 工具链](app/rust/README.md)。构建使用 Android Studio 的 Kotlin 插件目录，独立安装的编译器可通过 `KOTLIN_HOME` 指定。按实际安装位置调整 `app/build.ps1` 中的 SDK/JDK 路径，在项目根目录运行以下命令。
 
 ```powershell
 .\app\build.ps1 -SigningKey <原签名文件路径>

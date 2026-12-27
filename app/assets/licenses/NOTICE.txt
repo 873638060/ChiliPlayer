@@ -5,3 +5,4 @@ BASS_AAC 说明与 GPL 文本随源码包附带；本次交付用于用户本地
 下载入口：https://www.un4seen.com/bass.html
 完整上游说明见源码包 app/licenses。
 Rust 接口使用 jni-sys 0.3.0，MIT 许可文本见 jni-sys-MIT.txt。
+Kotlin 标准库 © JetBrains s.r.o. 及其贡献者，Apache License 2.0 许可文本见 kotlin-Apache-2.0.txt。

@@ -86,7 +86,7 @@ $tests = if ($Native) {
     @('QueueFallbackTest','QueueNativeTest')
 } else {
     @('FolderGrantTest','QueueRestoreTest','QueueFallbackTest','PlaybackInterruptionTest','SoftPlayerEndTest',
-      'QueueStrategyTest','QueueStartupTest','CheckpointRecoveryTest')
+      'QueueStrategyTest','QueueStartupTest','CheckpointRecoveryTest','HomeNullabilityTest')
 }
 $sources = @($tests | ForEach-Object { "$PSScriptRoot/$_.java" })
 $cp = (@($production,$classes) + $deps) -join ';'

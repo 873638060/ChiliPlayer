@@ -26,29 +26,37 @@ try {
         Invoke-Checked $cargo (@('test','-p','player-core') + $common)
         Invoke-Checked $cargo (@('build','-p','player-jni') + $common)
         $jdk = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { 'C:/Program Files/Android/Android Studio/jbr' }
-        $classes = (New-Item -ItemType Directory -Force "$work/bridge-check").FullName
-        Invoke-Checked "$jdk/bin/javac.exe" @('-encoding','UTF-8','--release','8','-d',$classes,
-            "$root/app/src/car/salt/player/RustBridge.java","$root/app/src/car/salt/player/PlaybackEnd.java",
+        . "$root/app/kotlin.ps1"
+        $classes = (New-Item -ItemType Directory -Force "$work/bridge-check/classes").FullName
+        Get-ChildItem -LiteralPath $classes -Recurse -File -Filter '*.class' | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+        $src = "$root/app/src/car/salt/player"
+        Invoke-KotlinCompile $jdk $classes @("$src/RustBridge.kt","$src/PlaybackEnd.kt")
+        $cp = "$classes;$(Get-KotlinHome)/lib/kotlin-stdlib.jar"
+        Invoke-Checked "$jdk/bin/javac.exe" @('-encoding','UTF-8','--release','8','-cp',$cp,'-d',$classes,
             "$PSScriptRoot/tests/QueueBridgeCheck.java",
             "$PSScriptRoot/tests/QueueFaultCheck.java","$PSScriptRoot/tests/QueueExitCheck.java",
             "$PSScriptRoot/tests/QueueSoakCheck.java","$PSScriptRoot/tests/NextChoiceCheck.java")
-        Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueBridgeCheck')
-        Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.NextChoiceCheck')
+        Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$cp,'car.salt.player.QueueBridgeCheck')
+        Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',"-Djava.library.path=$target/debug",'-cp',$cp,'car.salt.player.NextChoiceCheck')
         $markers = (New-Item -ItemType Directory -Path (Join-Path $classes ([guid]::NewGuid().ToString('N')))).FullName
         Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xmx96m','-Xcheck:jni',
-            "-Djava.library.path=$target/debug",'-cp',$classes,'car.salt.player.QueueSoakCheck',$markers)
+            "-Djava.library.path=$target/debug",'-cp',$cp,'car.salt.player.QueueSoakCheck',$markers)
         # Each JVM loads exactly one library. The deliberately old fixture never enters rust-libs.
         $old = (New-Item -ItemType Directory -Force "$work/bridge-check/protocol2").FullName
         Invoke-Checked (Get-Command rustc.exe -ErrorAction Stop).Source @('--edition=2021','--crate-type','cdylib',
             '--crate-name','chili_core','-o',"$old/chili_core.dll","$PSScriptRoot/tests/protocol2.rs")
-        foreach ($case in @('missing','protocol2','mismatch')) {
+        $previousLib = (New-Item -ItemType Directory -Force "$work/bridge-check/protocol4").FullName
+        Invoke-Checked (Get-Command rustc.exe -ErrorAction Stop).Source @('--edition=2021','--crate-type','cdylib',
+            '--cfg','protocol4','--crate-name','chili_core','-o',"$previousLib/chili_core.dll","$PSScriptRoot/tests/protocol2.rs")
+        foreach ($case in @('missing','protocol2','protocol4','mismatch')) {
             $library = switch ($case) {
                 'missing'  { "$work/bridge-check/no-library" }
                 'protocol2' { $old }
+                'protocol4' { $previousLib }
                 'mismatch' { "$target/debug" }
             }
             Invoke-Checked "$jdk/bin/java.exe" @('--enable-native-access=ALL-UNNAMED','-Xcheck:jni',
-                "-Djava.library.path=$library",'-cp',$classes,'car.salt.player.QueueFaultCheck',$case)
+                "-Djava.library.path=$library",'-cp',$cp,'car.salt.player.QueueFaultCheck',$case)
         }
         # Simulate interruption inside JNI in an isolated desktop JVM only.
         $fixture = (New-Item -ItemType Directory -Force "$classes/native-exit").FullName
@@ -63,7 +71,7 @@ try {
             & {
                 # PowerShell 7 may otherwise throw before we can check the deliberate exit.
                 $PSNativeCommandUseErrorActionPreference = $false
-                & "$jdk/bin/java.exe" --enable-native-access=ALL-UNNAMED -Xcheck:jni "-Djava.library.path=$library" -cp $classes car.salt.player.QueueExitCheck $case $markers
+                & "$jdk/bin/java.exe" --enable-native-access=ALL-UNNAMED -Xcheck:jni "-Djava.library.path=$library" -cp $cp car.salt.player.QueueExitCheck $case $markers
                 $expected = if ($case -eq 'exit') { 86 } else { 0 }
                 if ($LASTEXITCODE -ne $expected) { throw "JNI $case returned $LASTEXITCODE instead of $expected" }
                 if ($case -eq 'exit') { 'OK: isolated JNI exit (86)' }
@@ -93,6 +101,7 @@ try {
                 !($header -match 'Java_car_salt_player_RustBridge_protocolVersion$') -or
                 !($header -match 'Java_car_salt_player_RustBridge_completionAction$') -or
                 !($header -match 'Java_car_salt_player_RustBridge_preview$') -or
+                !($header -match 'Java_car_salt_player_RustBridge_navigation$') -or
                 !($header -match 'Java_car_salt_player_RustBridge_transition$') -or
                 !($header -match 'Java_car_salt_player_RustBridge_reorder$')) {
                 throw "Invalid JNI library for $triple"

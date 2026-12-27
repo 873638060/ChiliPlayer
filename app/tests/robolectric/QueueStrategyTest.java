@@ -64,7 +64,7 @@ public class QueueStrategyTest {
         return null;
     }
     @Test public void longPressDialogRequiresSaveAndLeavesLiveServiceAlone()throws Exception{
-        start(QueueStrategy.COMPARE);
+        start(QueueStrategy.RUST);
         Intent intent=new Intent(deck,Deck.class);
         shadowOf(deck.getApplication()).setUnbindServiceCallsOnServiceDisconnected(false);
         shadowOf(deck.getApplication()).setComponentNameAndServiceForBindServiceForIntent(
@@ -77,19 +77,23 @@ public class QueueStrategyTest {
             assertNotNull(title);
             assertTrue(title.performLongClick());
             AlertDialog dialog=ShadowAlertDialog.getLatestAlertDialog();
+            assertEquals(2,dialog.getListView().getCount());
+            assertEquals(QueueStrategy.label(QueueStrategy.RUST),dialog.getListView().getItemAtPosition(0));
+            assertEquals(QueueStrategy.label(QueueStrategy.COMPARE),dialog.getListView().getItemAtPosition(1));
             assertEquals(0,dialog.getListView().getCheckedItemPosition());
             dialog.getListView().setItemChecked(1,true);
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
             shadowOf(Looper.getMainLooper()).idle();
-            assertEquals(QueueStrategy.COMPARE,QueueStrategy.configured(prefs));
+            assertEquals(QueueStrategy.RUST,QueueStrategy.configured(prefs));
             assertTrue(logTitle(home.root).performLongClick());
             dialog=ShadowAlertDialog.getLatestAlertDialog();
             dialog.getListView().setItemChecked(1,true);
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             shadowOf(Looper.getMainLooper()).idle();
-            assertEquals(QueueStrategy.TRIAL,QueueStrategy.configured(prefs));
-            assertEquals(QueueStrategy.COMPARE,deck.queueStrategy());
+            assertEquals(QueueStrategy.COMPARE,QueueStrategy.configured(prefs));
+            assertEquals(QueueStrategy.RUST,deck.queueStrategy());
         }finally{activity.pause().stop().destroy();}
+        stop();start(QueueStrategy.COMPARE);
     }
     private void until(BooleanSupplier condition)throws Exception{
         for(int i=0;i<500;i++){
@@ -100,15 +104,14 @@ public class QueueStrategyTest {
         fail("strategy="+deck.queueStrategy()+", playing="+deck.playing()+", bridge="+bridge.enabled());
     }
     private void start(String expected)throws Exception{
+        assertEquals(expected,QueueStrategy.configured(prefs));
         service=Robolectric.buildService(Deck.class).create();
         deck=service.get();
         assertEquals(expected,deck.queueStrategy());
         Field field=Deck.class.getDeclaredField("rust");
         field.setAccessible(true);
         bridge=(RustBridge)field.get(deck);
-        if(QueueStrategy.JAVA.equals(expected))assertFalse(bridge.enabled());
-        if(QueueStrategy.TRIAL.equals(expected))
-            assertEquals(QueueStrategy.COMPARE,prefs.getString(QueueStrategy.KEY,QueueStrategy.COMPARE));
+        assertEquals(expected,QueueStrategy.configured(prefs));
         until(()->deck.restored);
     }
     @After public void stop(){
@@ -132,51 +135,56 @@ public class QueueStrategyTest {
         deck.step(1,false);playing(1);
     }
 
-    @Test public void defaultAndMalformedSettingsUseComparison()throws Exception{
-        start(QueueStrategy.COMPARE);stop();
+    @Test public void missingAndMalformedSettingsUseRustWithoutRewritingPreferences()throws Exception{
+        assertEquals("rust",QueueStrategy.RUST);
+        assertEquals("compare",QueueStrategy.COMPARE);
+        assertFalse(prefs.contains(QueueStrategy.KEY));
+        start(QueueStrategy.RUST);stop();
+        assertFalse(prefs.contains(QueueStrategy.KEY));
         choose("unknown-strategy");
-        start(QueueStrategy.COMPARE);stop();
+        start(QueueStrategy.RUST);stop();
+        assertEquals("unknown-strategy",prefs.getString(QueueStrategy.KEY,null));
         assertTrue(prefs.edit().putInt(QueueStrategy.KEY,42).commit());
-        start(QueueStrategy.COMPARE);
+        start(QueueStrategy.RUST);
+        assertEquals(42,prefs.getInt(QueueStrategy.KEY,-1));
     }
 
-    @Test public void failedTrialRemovalCannotEnableRust(){
+    @Test public void readingLegacyChoicesDoesNotRequireAWritableEditor(){
         ClassLoader loader=SharedPreferences.class.getClassLoader();
-        SharedPreferences.Editor editor=(SharedPreferences.Editor)Proxy.newProxyInstance(
-                loader,new Class<?>[]{SharedPreferences.Editor.class},(proxy,method,args)->{
-                    if("remove".equals(method.getName())){
+        for(String legacy:new String[]{"trial","java"}){
+            SharedPreferences readOnly=(SharedPreferences)Proxy.newProxyInstance(
+                    loader,new Class<?>[]{SharedPreferences.class},(proxy,method,args)->{
+                        if(!"getString".equals(method.getName()))throw new AssertionError(method);
                         assertEquals(QueueStrategy.KEY,args[0]);
-                        return proxy;
-                    }
-                    if("commit".equals(method.getName()))return false;
-                    throw new AssertionError(method);
-                });
-        SharedPreferences failing=(SharedPreferences)Proxy.newProxyInstance(
-                loader,new Class<?>[]{SharedPreferences.class},(proxy,method,args)->{
-                    if("getString".equals(method.getName()))return QueueStrategy.TRIAL;
-                    if("edit".equals(method.getName()))return editor;
-                    throw new AssertionError(method);
-                });
-        assertEquals(QueueStrategy.COMPARE,QueueStrategy.consume(failing));
+                        return legacy;
+                    });
+            String expected="trial".equals(legacy)?QueueStrategy.RUST:QueueStrategy.COMPARE;
+            assertEquals(expected,QueueStrategy.configured(readOnly));
+            assertEquals(expected,QueueStrategy.consume(readOnly));
+        }
     }
 
-    @Test public void javaOnlyPersistsUntilAChangeTakesEffectAtRestart()throws Exception{
-        choose(QueueStrategy.JAVA);
-        start(QueueStrategy.JAVA);playInOrder();stop();
-        start(QueueStrategy.JAVA);
-        choose(QueueStrategy.TRIAL);
-        assertEquals(QueueStrategy.JAVA,deck.queueStrategy());
-        assertFalse(bridge.enabled());
+    @Test public void legacyChoicesPersistAndOnlyChangePlaybackAfterRestart()throws Exception{
+        choose("java");
+        start(QueueStrategy.COMPARE);playInOrder();stop();
+        start(QueueStrategy.COMPARE);
+        choose("trial");
+        assertEquals(QueueStrategy.COMPARE,deck.queueStrategy());
+        until(()->!bridge.enabled());
         deck.step(1,false);playing(2);
-        stop();start(QueueStrategy.TRIAL);
+        stop();start(QueueStrategy.RUST);
+        deck.step(-1,false);playing(1);
+        stop();start(QueueStrategy.RUST);
+        deck.step(1,true);playing(2);
     }
 
-    @Test public void missingJniConsumesTrialAndKeepsJavaCheckpoint()throws Exception{
-        choose(QueueStrategy.TRIAL);
-        start(QueueStrategy.TRIAL);
+    @Test public void missingJniKeepsDefaultAndRestoresKotlinCheckpoint()throws Exception{
+        assertFalse(prefs.contains(QueueStrategy.KEY));
+        start(QueueStrategy.RUST);
         playInOrder();
         deck.seek(6789);deck.pauseTrack();
-        stop();start(QueueStrategy.COMPARE);
+        stop();start(QueueStrategy.RUST);
+        until(()->!bridge.enabled());
         assertFalse(deck.playing());
         assertEquals(6789,deck.position());
         assertEquals(1,deck.index);
@@ -185,13 +193,15 @@ public class QueueStrategyTest {
         deck.step(1,true);playing(1);
     }
 
-    @Test public void trialCannotBypassInterruptedCallMarker()throws Exception{
+    @Test public void rustAndComparisonCannotBypassInterruptedCallMarker()throws Exception{
         Context c=RuntimeEnvironment.getApplication();
         int code=c.getPackageManager().getPackageInfo(c.getPackageName(),0).versionCode;
         File marker=new File(c.getNoBackupFilesDir(),"chili-jni-"+code+".pending");
         assertTrue(marker.createNewFile());
-        choose(QueueStrategy.TRIAL);
-        start(QueueStrategy.TRIAL);playInOrder();stop();
+        choose(QueueStrategy.RUST);
+        start(QueueStrategy.RUST);playInOrder();stop();
+        assertEquals(QueueStrategy.RUST,prefs.getString(QueueStrategy.KEY,null));
+        choose(QueueStrategy.COMPARE);
         start(QueueStrategy.COMPARE);
         until(()->!bridge.enabled());
         assertTrue(marker.isFile());

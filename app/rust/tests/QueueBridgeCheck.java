@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Shared checks for the desktop JVM and an Android emulator, using the actual JNI library. */
 public final class QueueBridgeCheck {
-    private static int checks;
+    private static int checks, navigations;
     private static int transitions, rejected, reorders, rejectedReorders;
     private static final int RESTORE = 0, SELECT = 1, NEXT = 2, AUTO = 3, PREVIOUS = 4,
             INSERT = 5, REMOVE = 6, CLEAR = 7, CYCLE = 8;
@@ -34,7 +34,42 @@ public final class QueueBridgeCheck {
             throw new AssertionError("case " + checks + ": " + Arrays.toString(actual)
                     + " expected " + Arrays.toString(expected));
         }
+        int previous = order.length == 0 ? -1 : order[cursor == 0 ? order.length - 1 : cursor - 1];
+        checkNavigation(order, original, index, mode, pending, hash, -1,
+                new int[]{cursor, manual, natural, previous});
+        if (order.length != 0) {
+            // A repeated history entry is valid, even with a distinct preceding track.
+            int history = pending ? index : order[(cursor + 1) % order.length];
+            checkNavigation(order, original, index, mode, pending, hash, history,
+                    new int[]{cursor, manual, natural, history});
+        }
         checks++;
+    }
+
+    private static void checkNavigation(int[] order, int[] original, int index, int mode,
+                                        boolean pending, int hash, int history, int[] expected) {
+        int[] actual = RustBridge.navigation(order.length, index, mode, pending, hash, order, history);
+        if (!Arrays.equals(actual, expected) || !Arrays.equals(order, original)) {
+            throw new AssertionError("navigation " + navigations + " history=" + history
+                    + " actual=" + Arrays.toString(actual) + " expected=" + Arrays.toString(expected));
+        }
+        navigations++;
+    }
+
+    private static void rejectInvalidNavigation() {
+        for (int tail : new int[]{Integer.MIN_VALUE, -2, 2, Integer.MAX_VALUE}) {
+            if (RustBridge.navigation(2, 0, 1, false, 0, new int[]{1, 0}, tail) != null)
+                throw new AssertionError("invalid history accepted: " + tail);
+        }
+        if (RustBridge.navigation(0, 0, 0, false, 0, new int[0], 0) != null
+                || RustBridge.navigation(1, 0, 0, false, 0, null, -1) != null
+                || RustBridge.navigation(2, 0, 0, false, 0, new int[]{0}, -1) != null
+                || RustBridge.navigation(2, 0, 0, false, 0, new int[]{0, 0}, 1) != null
+                || RustBridge.navigation(1, -1, 0, false, 0, new int[]{0}, -1) != null
+                || RustBridge.navigation(1, 1, 0, false, 0, new int[]{0}, -1) != null
+                || RustBridge.navigation(1, 0, 3, false, 0, new int[]{0}, -1) != null) {
+            throw new AssertionError("invalid navigation accepted");
+        }
     }
 
     private static void transition(int op, int arg, int[] before, int[] expected) {
@@ -377,7 +412,7 @@ public final class QueueBridgeCheck {
 
     public static void main(String[] args) throws Exception {
         System.loadLibrary("chili_core");
-        if (RustBridge.protocolVersion() != 4) throw new AssertionError("protocol");
+        if (RustBridge.protocolVersion() != 5) throw new AssertionError("protocol");
         checkCompletion();
         check(new int[0], -1, 0, false, 0);
         Random random = new Random(87363);
@@ -406,6 +441,7 @@ public final class QueueBridgeCheck {
                 || RustBridge.preview(1, 1, 0, false, 0, new int[]{0}) != null) {
             throw new AssertionError("invalid snapshot accepted");
         }
+        rejectInvalidNavigation();
         checkTransitions();
         checkReorders();
         checkStepWorker();
@@ -421,7 +457,8 @@ public final class QueueBridgeCheck {
         } finally {
             bridge.close();
         }
-        System.out.println("OK: " + checks + " queue previews, " + transitions + " transitions, "
+        System.out.println("OK: " + checks + " queue previews, " + navigations + " navigations, "
+                + transitions + " transitions, "
                 + rejected + " rejected transitions, " + reorders + " reorders, "
                 + rejectedReorders + " rejected reorders, invalid previews and worker fallback");
     }

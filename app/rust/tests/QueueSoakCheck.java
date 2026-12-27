@@ -177,7 +177,7 @@ public final class QueueSoakCheck {
 
     public static void main(String[] args) throws Exception {
         System.loadLibrary("chili_core");
-        if (RustBridge.protocolVersion() != 4) throw new AssertionError("protocol");
+        if (RustBridge.protocolVersion() != 5) throw new AssertionError("protocol");
         QueueSoakCheck soak = new QueueSoakCheck();
         soak.playRounds();
         soak.checkWorker(new File(args[0], "worker.pending"));

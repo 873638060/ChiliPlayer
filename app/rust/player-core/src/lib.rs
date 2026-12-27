@@ -47,6 +47,42 @@ pub fn preview(
     Ok(targets(order, cursor, mode, has_pending, revision_hash))
 }
 
+/// Return [cursor, manual next, natural next, previous] from one live order.
+/// History contains source indices, not cursor positions. Only -1 means absent.
+pub fn navigation(
+    size: usize,
+    index: usize,
+    mode: i32,
+    has_pending: bool,
+    revision_hash: i32,
+    order: &[i32],
+    history_tail: i32,
+) -> Result<[i32; 4], QueueError> {
+    let history = match history_tail {
+        -1 => None,
+        id if id >= 0 && (id as usize) < size => Some(id),
+        _ => return Err(QueueError::InvalidIndex),
+    };
+    let [cursor, manual, natural] = preview(size, index, mode, has_pending, revision_hash, order)?;
+    if size == 0 {
+        return Ok([-1; 4]);
+    }
+    let previous = previous_target(order, cursor as usize, history);
+    Ok([cursor, manual, natural, previous])
+}
+
+// Both a prediction and the actual transition must prefer even a repeated
+// history entry over the preceding item in a nonempty, validated order.
+fn previous_target(order: &[i32], cursor: usize, history: Option<i32>) -> i32 {
+    history.unwrap_or_else(|| {
+        order[if cursor == 0 {
+            order.len() - 1
+        } else {
+            cursor - 1
+        }]
+    })
+}
+
 fn validate_order(size: usize, order: &[i32]) -> Result<(), QueueError> {
     if size != order.len() || size > i32::MAX as usize {
         return Err(QueueError::InvalidOrder);

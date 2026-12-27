@@ -1,4 +1,4 @@
-use player_core::{preview, revision_hash, Insertion, Queue, QueueError, Snapshot};
+use player_core::{navigation, preview, revision_hash, Insertion, Queue, QueueError, Snapshot};
 
 fn saved(index: i32, mode: i32, order: &[i32]) -> Snapshot {
     Snapshot {
@@ -29,6 +29,61 @@ fn strict_preview_checks_input_before_indexing() {
         Err(QueueError::InvalidMode)
     );
     assert!(preview(usize::MAX, usize::MAX, 0, false, 0, &[]).is_err());
+}
+
+#[test]
+fn navigation_prefers_source_history_and_wraps_in_play_order() {
+    assert_eq!(navigation(0, 0, 2, false, 0, &[], -1), Ok([-1; 4]));
+    for tail in [-1, 0] {
+        assert_eq!(navigation(1, 0, 1, false, 0, &[0], tail), Ok([0; 4]));
+    }
+    let order = [2, 0, 3, 1];
+    for mode in 0..=2 {
+        for pending in [false, true] {
+            for (cursor, &index) in order.iter().enumerate() {
+                let expected = preview(4, index as usize, mode, pending, -37, &order).unwrap();
+                for tail in -1..4 {
+                    let result =
+                        navigation(4, index as usize, mode, pending, -37, &order, tail).unwrap();
+                    assert_eq!(result[..3], expected);
+                    let previous = if tail == -1 {
+                        order[(cursor + 3) % 4]
+                    } else {
+                        tail
+                    };
+                    assert_eq!(result[3], previous);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn navigation_rejects_bad_history_and_live_snapshots() {
+    for tail in [i32::MIN, -2, 2, i32::MAX] {
+        assert_eq!(
+            navigation(2, 0, 1, false, 0, &[0, 1], tail),
+            Err(QueueError::InvalidIndex)
+        );
+    }
+    assert_eq!(
+        navigation(0, 0, 0, false, 0, &[], 0),
+        Err(QueueError::InvalidIndex)
+    );
+    assert_eq!(
+        navigation(1, 1, 0, false, 0, &[0], -1),
+        Err(QueueError::InvalidIndex)
+    );
+    assert_eq!(
+        navigation(1, 0, 3, false, 0, &[0], -1),
+        Err(QueueError::InvalidMode)
+    );
+    for order in [&[0, 0][..], &[-1, 1], &[0, 2], &[1]] {
+        assert_eq!(
+            navigation(2, 0, 0, false, 0, order, 1),
+            Err(QueueError::InvalidOrder)
+        );
+    }
 }
 
 #[test]
@@ -192,7 +247,19 @@ fn mixed_commands_keep_preview_and_restart_consistent() {
         )
         .unwrap();
         assert_eq!(q.preview(step), expected);
-        let restored = Queue::restore(s.order.len(), s.clone(), 0).unwrap();
+        let mut restored = Queue::restore(s.order.len(), s.clone(), 0).unwrap();
         assert_eq!(restored.snapshot(), s);
+        let planned = navigation(
+            s.order.len(),
+            s.index as usize,
+            s.mode,
+            !s.pending.is_empty(),
+            step,
+            &s.order,
+            s.history.last().copied().unwrap_or(-1),
+        )
+        .unwrap();
+        assert_eq!(planned[..3], expected);
+        assert_eq!(planned[3], restored.previous().unwrap_or(-1));
     }
 }

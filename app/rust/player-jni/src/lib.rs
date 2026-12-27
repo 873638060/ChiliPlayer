@@ -8,7 +8,7 @@ use std::{
     ptr,
 };
 
-// Limit diagnostics on pathological snapshots. Java playback remains independent.
+// Bound copies of live orders before allocating native memory.
 const MAX_ENTRIES: jint = 1_000_000;
 
 #[no_mangle]
@@ -16,7 +16,7 @@ pub extern "system" fn Java_car_salt_player_RustBridge_protocolVersion(
     _: *mut JNIEnv,
     _: jclass,
 ) -> jint {
-    4
+    5
 }
 
 /// Pure scalar decision. Android retains the player and any storage probe.
@@ -49,21 +49,72 @@ pub unsafe extern "system" fn Java_car_salt_player_RustBridge_preview(
     revision_hash: jint,
     order: jintArray,
 ) -> jintArray {
-    if !(0..=MAX_ENTRIES).contains(&size) || index < 0 {
-        return ptr::null_mut();
-    }
     // SAFETY: this native method receives its arguments directly from the JVM.
     unsafe {
-        map_array(env, order, size..=size, |snapshot| {
+        map_order(env, size, index, order, |snapshot, current| {
             player_core::preview(
                 snapshot.len(),
-                index as usize,
+                current,
                 mode,
                 pending != JNI_FALSE,
                 revision_hash,
                 snapshot,
             )
             .ok()
+        })
+    }
+}
+
+/// Returns [cursor, manual next, natural next, previous], or null on invalid input.
+///
+/// # Safety
+/// The JVM supplies the current thread's environment and a local int[] or null.
+/// Neither is retained.
+#[no_mangle]
+pub unsafe extern "system" fn Java_car_salt_player_RustBridge_navigation(
+    env: *mut JNIEnv,
+    _: jclass,
+    size: jint,
+    index: jint,
+    mode: jint,
+    pending: jboolean,
+    revision_hash: jint,
+    order: jintArray,
+    history_tail: jint,
+) -> jintArray {
+    // SAFETY: this native method receives its arguments directly from the JVM.
+    unsafe {
+        map_order(env, size, index, order, |snapshot, current| {
+            player_core::navigation(
+                snapshot.len(),
+                current,
+                mode,
+                pending != JNI_FALSE,
+                revision_hash,
+                snapshot,
+                history_tail,
+            )
+            .ok()
+        })
+    }
+}
+
+/// # Safety
+/// The caller must meet the JNI reference requirements of map_array.
+unsafe fn map_order<T: AsRef<[jint]>>(
+    env: *mut JNIEnv,
+    size: jint,
+    index: jint,
+    order: jintArray,
+    run: impl FnOnce(&[jint], usize) -> Option<T> + UnwindSafe,
+) -> jintArray {
+    if !(0..=MAX_ENTRIES).contains(&size) || index < 0 {
+        return ptr::null_mut();
+    }
+    // SAFETY: pass through the same environment and reference, requiring exact length.
+    unsafe {
+        map_array(env, order, size..=size, move |input| {
+            run(input, index as usize)
         })
     }
 }
