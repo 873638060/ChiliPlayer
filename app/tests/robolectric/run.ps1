@@ -85,7 +85,8 @@ $tests = if ($Native) {
     # Reuse the audio and journal shadows, but never run missing-library tests here.
     @('QueueFallbackTest','QueueNativeTest')
 } else {
-    @('FolderGrantTest','QueueRestoreTest','QueueFallbackTest','PlaybackInterruptionTest','SoftPlayerEndTest','QueueStrategyTest')
+    @('FolderGrantTest','QueueRestoreTest','QueueFallbackTest','PlaybackInterruptionTest','SoftPlayerEndTest',
+      'QueueStrategyTest','QueueStartupTest','CheckpointRecoveryTest')
 }
 $sources = @($tests | ForEach-Object { "$PSScriptRoot/$_.java" })
 $cp = (@($production,$classes) + $deps) -join ';'

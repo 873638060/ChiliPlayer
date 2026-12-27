@@ -113,6 +113,7 @@ public final class Deck extends Service {
     private int rustUses;
     private boolean loggedManual,loggedNatural,loggedMiss;
     private boolean checkpointScheduled;
+    private boolean queueReadFailed;
     private final Runnable checkpoint=()->{
         checkpointScheduled=false;
         if(advanceClock()&&playing())saveMark();
@@ -158,6 +159,7 @@ public final class Deck extends Service {
     private void closeSession(String reason){
         if(closed)return;
         closed=true;
+        startup.clear();
         rust.close();
         nextChoice=null;
         observedOrder=null;
@@ -194,11 +196,44 @@ public final class Deck extends Service {
             try{Object raw=Store.readJson(this,"deck-snapshot");
                 if(!(raw instanceof JSONObject)){loaded.addAll(Track.unpack(Library.load(this,"queue")));selected=prefs().getInt("index",0);position=prefs().getInt("mark",0);playMode=prefs().getInt("mode",1);}
                 else{JSONObject state=(JSONObject)raw;loaded.addAll(Track.unpack(state.getJSONArray("queue")));sequence=state.optJSONArray("order");rev=state.getString("revision");selected=state.optInt("index");position=state.optInt("mark");playMode=state.optInt("mode",1);next=state.optJSONArray("next");past=state.optJSONArray("history");
-                    Object rawCheckpoint=Store.readJson(this,"deck-position");if(rawCheckpoint instanceof JSONObject){JSONObject saved=(JSONObject)rawCheckpoint;if(rev.equals(saved.optString("revision"))){selected=saved.optInt("index",selected);position=saved.optInt("mark",position);playMode=saved.optInt("mode",playMode);next=saved.optJSONArray("next");past=saved.optJSONArray("history");}}
+                    // A checkpoint is optional. Its failure must not discard a valid queue order.
+                    try{
+                        JSONObject saved=Store.readPosition(this,rev,loaded.size());
+                        if(saved!=null){
+                            selected=saved.getInt("index");
+                            position=saved.getInt("mark");
+                            playMode=saved.getInt("mode");
+                            if(saved.has("next"))next=saved.getJSONArray("next");
+                            if(saved.has("history"))past=saved.getJSONArray("history");
+                        }
+                    }catch(java.io.IOException e){
+                        Journal.event(this,"播放进度异常，沿用队列快照中的进度和顺序");
+                    }
                 }
             }catch(Exception e){error="播放记录读取失败，已保留原文件";Journal.event(this,error+" · "+e.getClass().getSimpleName());}
             final int n=selected,p=position,m=playMode;final String r=rev,warning=error;final JSONArray pending=next,previous=past,savedOrder=sequence;
-            clock.post(()->{if(destroyed)return;queue.addAll(loaded);index=Math.max(0,Math.min(n,queue.size()-1));mark=Math.max(0,p);mode=Math.max(0,Math.min(2,m));revision=r;restoreIndices(explicitNext,pending);restoreIndices(history,previous);restored=true;if(warning.isEmpty())restoreOrder(savedOrder);else resetOrder(mode==1,index);message=warning;Journal.event(this,"恢复播放队列 "+queue.size()+" 首，进度 "+mark+" ms");SoftPlayer.warmup(this);state();});
+            clock.post(()->{
+                if(destroyed||closed)return;
+                queueReadFailed=!warning.isEmpty();
+                if(queueReadFailed){
+                    loaded.clear();
+                    startup.clear();
+                }
+                queue.addAll(loaded);
+                index=Math.max(0,Math.min(n,queue.size()-1));
+                mark=Math.max(0,p);
+                mode=Math.max(0,Math.min(2,m));
+                revision=r;
+                restoreIndices(explicitNext,pending);
+                restoreIndices(history,previous);
+                restored=true;
+                if(queueReadFailed)resetOrder(mode==1,index);
+                else restoreOrder(savedOrder);
+                message=warning;
+                Journal.event(this,"恢复播放队列 "+queue.size()+" 首，进度 "+mark+" ms");
+                SoftPlayer.warmup(this);
+                drainStartup();
+            });
         });
         session=new MediaSession(this,"NewSaltCar");session.setFlags(3);
         session.setCallback(new MediaSession.Callback(){
@@ -211,6 +246,36 @@ public final class Deck extends Service {
         if(i!=null){String a=i.getAction();if("toggle".equals(a))toggle();if("next".equals(a))step(1,false);}
         return START_NOT_STICKY;
     }
+    // Main looper only. Never replay a truncated sequence against the wrong queue.
+    private final ArrayDeque<Runnable> startup=new ArrayDeque<>();
+    private boolean overflow,replaying,savePending,listPending;
+    private String startupTrigger;
+    private boolean defer(Runnable command){
+        if(closed||destroyed)return true;
+        if(restored)return false;
+        if(!overflow){
+            if(startup.size()<32)startup.addLast(command);
+            else{
+                startup.clear();
+                overflow=true;
+                playbackEvent("恢复前操作过多，已取消待处理指令");
+            }
+        }
+        return true;
+    }
+    private void drainStartup(){
+        if(startup.isEmpty()){state();return;}
+        // Apply edits in arrival order, but take focus and open only the final track.
+        replaying=true;
+        try{while(!startup.isEmpty())startup.removeFirst().run();}
+        finally{replaying=false;}
+        if(savePending)persist(listPending);
+        invalidateOrder();
+        if(want){
+            want=false;
+            resumeTrack(startupTrigger);
+        }else state();
+    }
     Track current(){return index>=0&&index<queue.size()?queue.get(index):null;}
     boolean playing(){return ready&&audio!=null&&audio.isPlaying();}
     String audioSpec(){return ready&&audio!=null?audio.audioSpec():"";}
@@ -218,10 +283,21 @@ public final class Deck extends Service {
     int softwareFrames(){return audio==null?0:audio.decodedFrames();}
     int position(){return ready&&!probingEnd?audio.getCurrentPosition():mark;}
     int duration(){int actual=ready?Math.max(0,audio.getDuration()):0;return actual>0?actual:current()==null?0:Math.max(0,current().data.optInt("duration",0));}
-    void restoreIndices(ArrayDeque<Integer> target,JSONArray values){if(values!=null)for(int i=0;i<values.length();i++){int value=values.optInt(i,-1);if(value>=0&&value<queue.size())target.add(value);}}
+    void restoreIndices(ArrayDeque<Integer> target,JSONArray values){
+        if(values==null)return;
+        boolean pending=target==explicitNext;
+        HashSet<Integer> seen=pending?new HashSet<>():null;
+        for(int i=0;i<values.length();i++){
+            int value=values.optInt(i,-1);
+            if(value<0||value>=queue.size())continue;
+            if(pending&&(value==index||!seen.add(value)))continue;
+            target.add(value);
+            if(!pending&&target.size()>256)target.removeFirst();
+        }
+    }
     JSONObject positionState()throws Exception{return new JSONObject().put("revision",revision).put("index",index).put("mark",mark).put("mode",mode).put("next",new JSONArray(explicitNext)).put("history",new JSONArray(history));}
     void seek(int p){
-        if(closed||destroyed)return;
+        if(defer(()->seek(p)))return;
         completionEpoch++;
         mark=Math.max(0,p);
         if(ready&&!probingEnd)audio.seekTo(mark);
@@ -230,11 +306,12 @@ public final class Deck extends Service {
         if(probingEnd&&want&&!focusPaused)resumeTrack("中断后定位");
         else state();
     }
-    void saveMark(){mark=position();persist(false);}
+    void saveMark(){if(closed||destroyed)return;mark=position();persist(false);}
     void persist(boolean list){
-        if(!restored)return;
+        if(!restored||closed||destroyed||queueReadFailed)return;
+        if(replaying){savePending=true;listPending|=list;return;}
         final String rev=revision;
-        final int idx=index,mk=mark,md=mode;
+        final int idx=index,mk=mark,md=mode,size=queue.size();
         final ArrayList<Integer> nextCopy=new ArrayList<>(explicitNext);
         final ArrayList<Integer> histCopy=new ArrayList<>(history);
         final ArrayList<Integer> orderCopy=list?new ArrayList<>(order):null;
@@ -244,7 +321,9 @@ public final class Deck extends Service {
                 JSONObject snapshot=new JSONObject().put("revision",rev).put("index",idx).put("mark",mk).put("mode",md)
                         .put("next",new JSONArray(nextCopy)).put("history",new JSONArray(histCopy));
                 if(queueCopy!=null)snapshot.put("queue",Track.pack(queueCopy)).put("order",new JSONArray(orderCopy));
-                Store.save(this,list?"deck-snapshot":"deck-position",snapshot.toString().getBytes("UTF-8"));
+                byte[] data=snapshot.toString().getBytes("UTF-8");
+                if(list)Store.save(this,"deck-snapshot",data);
+                else Store.savePosition(this,rev,size,data);
             }catch(Exception e){
                 Journal.event(this,"播放记录保存失败 · "+e.getClass().getSimpleName());
                 clock.post(()->{if(!destroyed){message="播放记录尚未保存，请检查存储空间";state();}});
@@ -255,7 +334,7 @@ public final class Deck extends Service {
         observedOrder=null;
         nextChoice=null;
     }
-    void saveList(){invalidateOrder();revision=UUID.randomUUID().toString();persist(true);}
+    void saveList(){if(closed||destroyed)return;invalidateOrder();revision=UUID.randomUUID().toString();persist(true);}
     // queue stays in source order. All navigation and display use these source indices.
     final ArrayList<Integer> order=new ArrayList<>();
     private void resetOrder(boolean shuffle,int first){
@@ -298,7 +377,7 @@ public final class Deck extends Service {
         return order.indexOf(index);
     }
     void cycleMode(){
-        if(!restored)return;
+        if(defer(this::cycleMode))return;
         long seed=mode==0?random.nextLong():0L;
         RustBridge.Step step=mode==0
                 ?beforeEdit(RustBridge.ENTER_SHUFFLE,0,queue.size(),seed)
@@ -314,7 +393,13 @@ public final class Deck extends Service {
         replace(tracks,selected,false);
     }
     private void replace(List<Track> tracks,int selected,boolean shuffleAll){
-        if(tracks.isEmpty()||!restored)return;
+        if(closed||destroyed||tracks.isEmpty())return;
+        if(!restored){
+            if(overflow)return;
+            List<Track> selection=new ArrayList<>(tracks);
+            defer(()->replace(selection,selected,shuffleAll));
+            return;
+        }
         // Use one independent stream per shuffle, whether diagnostics run or not.
         // Random play draws the starting item before Fisher-Yates uses that stream.
         boolean shuffled=shuffleAll||mode==1;
@@ -333,7 +418,7 @@ public final class Deck extends Service {
         for(int n:copy){if(delta<0&&n==at)continue;values.add(n>=at?n+delta:n);}
     }
     void insert(Track t){
-        if(!restored)return;
+        if(defer(()->insert(t)))return;
         int pos=cursor(),at=-1,from=-1;
         String key=t.mediaKey();
         for(int i=pos+1;i<order.size();i++){
@@ -357,13 +442,13 @@ public final class Deck extends Service {
         release();mark=0;want=false;abandonFocus();stopForeground(true);notificationShown=false;
     }
     void clearQueue(){
-        if(!restored)return;
+        if(defer(this::clearQueue))return;
         RustBridge.Step step=beforeEdit(RustBridge.CLEAR,0);
         stopQueue();queue.clear();order.clear();explicitNext.clear();history.clear();index=0;
         saveList();afterEdit(step);state();
     }
     void remove(int n){
-        if(!restored||n<0||n>=queue.size())return;
+        if(defer(()->remove(n))||n<0||n>=queue.size())return;
         RustBridge.Step step=beforeEdit(RustBridge.REMOVE,n);
         int pos=cursor();mark=position();
         queue.remove(n);order.remove(Integer.valueOf(n));
@@ -377,7 +462,7 @@ public final class Deck extends Service {
     }
     void select(int n){select(n,"手动选曲",RustBridge.SELECT);}
     private void select(int n,String trigger,int op){
-        if(!restored||n<0||n>=queue.size())return;
+        if(defer(()->select(n,trigger,op))||n<0||n>=queue.size())return;
         RustBridge.Step step=beforeEdit(op,n);
         if(n!=index){history.addLast(index);while(history.size()>256)history.removeFirst();}
         activate(n,trigger,step);
@@ -402,7 +487,7 @@ public final class Deck extends Service {
         return beforeEdit(op,arg,-1,0L);
     }
     private RustBridge.Step beforeEdit(int op,int arg,int newSize,long seed){
-        if(!rust.enabled()||destroyed||order.size()!=queue.size()||newSize>RustBridge.MAX_EDIT_SIZE)return null;
+        if(replaying||!rust.enabled()||destroyed||order.size()!=queue.size()||newSize>RustBridge.MAX_EDIT_SIZE)return null;
         if(op==RustBridge.INSERT&&arg<0&&order.size()>=RustBridge.MAX_EDIT_SIZE)return null;
         int[] before=RustBridge.snapshot(index,mode,order,explicitNext,history);
         return before==null?null:new RustBridge.Step(op,arg,revision.hashCode(),before,newSize,seed);
@@ -466,7 +551,8 @@ public final class Deck extends Service {
         return next;
     }
     void step(int delta,boolean finished){
-        if(closed||destroyed||!restored||queue.isEmpty())return;
+        if(finished&&!restored)return;
+        if(defer(()->step(delta,finished))||queue.isEmpty())return;
         int pos=cursor();
         if(delta<0){
             RustBridge.Step step=beforeEdit(RustBridge.PREVIOUS,0);
@@ -488,8 +574,10 @@ public final class Deck extends Service {
         }
         select(next,finished?"自动续播":"手动切歌",finished?RustBridge.AUTO:RustBridge.NEXT);
     }
-    void toggle(){if(want)pauseTrack();else resumeTrack();}
+    void toggle(){if(defer(this::toggle))return;if(want)pauseTrack();else resumeTrack();}
     void pauseTrack(){
+        if(defer(this::pauseTrack))return;
+        if(replaying){want=false;saveMark();return;}
         completionEpoch++;
         if(storageFailureAt>=0){release();message="";}
         else cancelStorageRetry();
@@ -573,7 +661,10 @@ public final class Deck extends Service {
     String playbackStatus(){if(!message.isEmpty())return message;if(current()==null)return "尚未选择歌曲";if(!want)return "已暂停";if(focusPaused)return "等待其他音频结束";if(!ready)return "正在读取音频…";return playing()?(ducked?"正在播放 · 暂时降低音量":"正在播放"):"正在缓冲…";}
     void resumeTrack(){resumeTrack("播放或续播");}
     boolean advanceClock(){return want&&ready&&!focusPaused;}
-    private void resumeTrack(String trigger){if(destroyed||closed||!restored||storageRetryPending)return;Track track=current();if(track==null)return;
+    private void resumeTrack(String trigger){
+        if(defer(()->resumeTrack(trigger))||storageRetryPending)return;
+        Track track=current();if(track==null)return;
+        if(replaying){want=true;startupTrigger=trigger;return;}
         if(!want)cancelStorageRetry();
         startTrack(track,trigger);
     }
@@ -924,6 +1015,7 @@ public final class Deck extends Service {
         });
     }
     void state(){
+        if(replaying)return;
         scheduleCheckpoint();
         compareQueue(null);
         Track t=current();
@@ -1024,6 +1116,6 @@ public final class Deck extends Service {
         super.onTaskRemoved(rootIntent);
         playbackEvent("任务卡片被移除，播放中="+playing()+"，降音="+ducked);
     }
-    public void onDestroy(){destroyed=true;closeCapsule();artworkReader.shutdownNow();unregisterReceiver(storage);unregisterReceiver(shutdown);unregisterReceiver(noisy);clock.removeCallbacksAndMessages(null);saveMark();release();abandonFocus();closeSession("服务销毁");reader.shutdownNow();session.release();stopForeground(true);super.onDestroy();}
+    public void onDestroy(){saveMark();destroyed=true;closeCapsule();artworkReader.shutdownNow();unregisterReceiver(storage);unregisterReceiver(shutdown);unregisterReceiver(noisy);clock.removeCallbacksAndMessages(null);release();abandonFocus();closeSession("服务销毁");reader.shutdownNow();session.release();stopForeground(true);super.onDestroy();}
 }
 

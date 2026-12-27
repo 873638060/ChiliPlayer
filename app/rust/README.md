@@ -2,7 +2,7 @@
 
 ## 当前边界
 
-0.8.13（46）默认由 Java 选曲，Rust 在后台对照队列变更与曲尾处理。可以让一次播放服务试用 Rust 算出的下一首。Android 的 `Deck` 持有真实队列，负责音频焦点、播放和存档。BASS、原生 View 和旧数据格式保持沿用。
+0.8.14（47）默认由 Java 选曲，Rust 在后台对照队列变更与曲尾处理。可以让一次播放服务试用 Rust 算出的下一首。Android 的 `Deck` 持有真实队列，负责音频焦点、播放和存档。BASS、原生 View 和旧数据格式保持沿用。
 
 ## 选择队列策略
 
@@ -17,6 +17,12 @@
 试用时，Rust 对同一份快照计算手动下一首和自然续播的源索引，并独立重放队列变更。两项检查都与 Java 一致、JNI 中断标记已清理，结果才可用。切歌时还会核对最新请求、完整修订号、顺序快照、播放位置、模式及是否有待插播歌曲。错过本次切歌或快照已过期时，Java 立即计算目标，不等待后台线程。
 
 服务首次采用手动或自动结果时记录「已采用 Rust 下一首」。发现差异、协议异常或调用失败时，本次服务停用 Rust，已核对的结果也会失效。上一首、曲尾是否续播、洗牌、音频输出和存档仍由 Java 控制。此试验用于检验能否安全切换选曲路径，尚无性能结论。
+
+## 冷启动与存档
+
+恢复队列前，服务按收到的顺序暂存最多 32 条操作。恢复后依次处理变更，只为最终需要播放的曲目申请焦点并打开音频。如果最后一条是暂停，就不启动播放。服务关闭、队列读取失败或超过容量时整批取消，避免用残缺的指令序列操作另一首歌。恢复后的队列继续参与 Rust 对照。
+
+读取 `deck-snapshot` 和 `deck-position` 时分别检查主文件和备份。只有修订号相同、字段类型与索引范围有效的进度才会覆盖快照。两份进度都无法使用时，保留快照中的顺序和进度。写回前先在应用私有目录另存损坏的进度文件，备份出错则中止写入。队列本身无法读取时，本次服务禁止改写存档。恢复旧队列时只对待插播项去重并排除当前曲目，历史保留最近 256 个有效条目，允许重复。
 
 ## 核心模块
 
@@ -89,10 +95,16 @@ $env:ANDROID_NDK_HOME = 'C:\Android\Sdk\ndk\25.2.9519653'
 
 先确认当前版本 APK、`build/chiliplayer/classes` 和待测源码来自同一次构建。以下脚本不连接设备，不重新构建 APK，也不联网下载依赖。
 
-- `pwsh -NoProfile -File app/tests/robolectric/run.ps1` 在无 JNI 库的环境模拟 API 23 与 28，共 68 项。涵盖目录授权、队列恢复、Java 备用路径、[播放中断](../tests/robolectric/PlaybackInterruptionTest.java)、[曲尾回调](../tests/robolectric/SoftPlayerEndTest.java)和[策略设置](../tests/robolectric/QueueStrategyTest.java)。
+- `pwsh -NoProfile -File app/tests/robolectric/run.ps1` 在无 JNI 库的环境模拟 API 23 与 28，共 110 项。涵盖目录授权、队列恢复、Java 备用路径、[播放中断](../tests/robolectric/PlaybackInterruptionTest.java)、[曲尾回调](../tests/robolectric/SoftPlayerEndTest.java)、[策略设置](../tests/robolectric/QueueStrategyTest.java)、[启动指令](../tests/robolectric/QueueStartupTest.java)和[进度恢复](../tests/robolectric/CheckpointRecoveryTest.java)。
 - 先运行 `./app/rust/build.ps1 -HostTests` 生成桌面动态库，再运行 `pwsh -NoProfile -File app/tests/robolectric/run.ps1 -Native`。每个模拟 API 单独启动 JVM，共 20 项[播放服务与真实桌面 JNI 联测](../tests/robolectric/QueueNativeTest.java)。包括重复曲尾回调、单曲循环插播、随机跨轮、2,084 首队列恢复、8,192 首上限、后台阻塞时删歌、差异停用和主动切回 Java。音频设备和系统服务为模拟对象。
 
-需要 Android SDK 36 和 Android Studio JBR。Gradle 缓存需包含[脚本](../tests/robolectric/run.ps1)列出的 Robolectric 4.17 等依赖，Maven 本地仓库需要 Android 6、9 和 16 的 `android-all-instrumented` 文件。路径可以通过 `-Jdk`、`-Sdk`、`-GradleCache` 指定。Maven 缓存位置用 `-MavenRepo` 指定。本机扩展的 246 项回归另用了历史测试文件，已包含这 68 项。20 项桌面 JNI 联测独立计数。
+需要 Android SDK 36 和 Android Studio JBR。Gradle 缓存需包含[脚本](../tests/robolectric/run.ps1)列出的 Robolectric 4.17 等依赖，Maven 本地仓库需要 Android 6、9 和 16 的 `android-all-instrumented` 文件。路径可以通过 `-Jdk`、`-Sdk`、`-GradleCache` 指定。Maven 缓存位置用 `-MavenRepo` 指定。本机扩展的 288 项回归另用了历史测试文件，已包含这 110 项。20 项桌面 JNI 联测独立计数。
+
+## 在 ARM 模拟器核对打包后的 JNI
+
+在已启动的独立 ARM 模拟器上，从仓库根目录执行 `pwsh -NoProfile -File app/rust/tests/check-emulator.ps1 -Serial emulator-5592`，将编号换成本机测试模拟器的编号。脚本只接受模拟器，检查系统属性和处理器架构。测试会在 `/data/local/tmp` 中创建单独目录，放入测试 DEX、原 APK 和从 APK 中提取的 Rust 库，再运行两个独立进程。不会安装应用、修改应用数据或播放歌曲。主机记录在 `build/chiliplayer/android-checks/`，模拟器临时文件随测试实例保留。
+
+脚本检查测试 DEX 与原 APK 的类定义没有重叠。队列桥接代码从原 APK 加载。应用内的实际播放、媒体会话、存档和设备兼容性需要另行核对。
 
 ## 设备核对和后续切换条件
 

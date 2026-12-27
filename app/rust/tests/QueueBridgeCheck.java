@@ -9,7 +9,7 @@ import java.util.Random;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
-/** Runs with a desktop JVM and the actual JNI library, without an Android device. */
+/** Shared checks for the desktop JVM and an Android emulator, using the actual JNI library. */
 public final class QueueBridgeCheck {
     private static int checks;
     private static int transitions, rejected, reorders, rejectedReorders;
@@ -165,7 +165,8 @@ public final class QueueBridgeCheck {
                 Object song = source.remove(arg);
                 order.remove(song);
                 pending.remove(song);
-                history.removeIf(item -> item == song);
+                // Collection.removeIf is missing on API 23. Compare song identities as before.
+                for (int i=history.size()-1;i>=0;i--) if (history.get(i)==song) history.remove(i);
                 if (song == current) {
                     current = order.isEmpty() ? null : order.get(pos % order.size());
                     pending.remove(current);
